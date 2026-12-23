@@ -1,0 +1,75 @@
+# Builds the Windows installer, installs it on a clean Windows machine and tries it out.
+# A release is published once per version: raise "version" in package.json to publish a new one.
+name: Windows installer
+
+on:
+  push:
+    branches: [main, 'claude/**']
+
+permissions:
+  contents: write
+
+jobs:
+  installer:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npm run lint
+      - run: npm run build:icon
+      - run: npx vite build --mode desktop
+      - run: npx electron-builder --win nsis --publish never
+
+      - name: Collect the installer
+        id: installer
+        run: |
+          $version = (Get-Content package.json -Raw | ConvertFrom-Json).version
+          $name = "Shree-Krishna-Enterprise-Setup-$version.exe"
+          $built = @(Get-ChildItem release -Filter *.exe -File)
+          if ($built.Count -ne 1) { throw "Expected one installer, found $($built.Count)" }
+          New-Item -ItemType Directory out | Out-Null
+          Copy-Item $built[0].FullName "out/$name"
+          (Get-FileHash "out/$name" -Algorithm SHA256).Hash
+          "version=$version" >> $env:GITHUB_OUTPUT
+          "file=out/$name" >> $env:GITHUB_OUTPUT
+
+      - name: Install, use, reinstall and use again
+        env:
+          INSTALLER: ${{ steps.installer.outputs.file }}
+        run: |
+          npm install --no-save --ignore-scripts playwright-core@1.56.1
+          foreach ($run in 'first', 'again') {
+            $setup = Start-Process -FilePath (Resolve-Path $env:INSTALLER) -ArgumentList '/S' -PassThru
+            if (-not $setup.WaitForExit(180000)) { throw 'The installer did not finish' }
+            if ($setup.ExitCode -ne 0) { throw "The installer failed: $($setup.ExitCode)" }
+            $exe = Get-ChildItem "$env:LOCALAPPDATA\Programs", $env:ProgramFiles -Recurse -Filter 'Shree Krishna Enterprise.exe' -ErrorAction SilentlyContinue | Select-Object -First 1
+            if (-not $exe) { throw 'The installed app was not found' }
+            node scripts/check-installed-app.cjs $exe.FullName $run
+            if ($LASTEXITCODE -ne 0) { throw 'The installed app check failed' }
+          }
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-installer
+          path: out/*.exe
+
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: v${{ steps.installer.outputs.version }}
+          INSTALLER: ${{ steps.installer.outputs.file }}
+        run: |
+          gh api "repos/$env:GITHUB_REPOSITORY/releases/tags/$env:TAG" --silent 2>$null
+          if ($LASTEXITCODE -eq 0) { "$env:TAG is already published"; exit 0 }
+          gh release create $env:TAG $env:INSTALLER --repo $env:GITHUB_REPOSITORY --target $env:GITHUB_SHA --title "Shree Krishna Enterprise $env:TAG" --notes "Windows installer (64-bit). Take a backup in Settings before installing over an older version."
+          exit $LASTEXITCODE
