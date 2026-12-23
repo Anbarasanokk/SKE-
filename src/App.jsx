@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
 import { createRoot } from 'react-dom/client'
 import { browserLocalPersistence, onAuthStateChanged, setPersistence, signInWithEmailAndPassword, signOut } from 'firebase/auth'
-import { addDoc, collection, deleteDoc, doc, getDocs, limit, orderBy, query, updateDoc, where } from 'firebase/firestore'
+import { addDoc, collection, deleteDoc, doc, getDocs, limit, orderBy, query, updateDoc } from 'firebase/firestore'
 import QRCode from 'qrcode'
 import { auth, db, isFirebaseConfigured, isOfflineDesktopBuild } from './firebase'
 import companyLogo from './assets/SK-LOGO.png'
@@ -51,6 +51,36 @@ if (typeof window !== 'undefined' && window.offlineFiles && window.Storage) {
     storagePrototype.__skeModuleSyncInstalled = true
   }
 }
+
+// Older versions gave every new product in one purchase the same id. Give each
+// repeated id a new one (the first product keeps its id, so old bills still match).
+function repairDuplicateProductIds() {
+  try {
+    const products = JSON.parse(localStorage.getItem('ske-products') || 'null')
+    if (!Array.isArray(products)) return
+    const usedIds = new Set(products.map((product) => product.id))
+    const seenIds = new Set()
+    let repaired = false
+    const nextProducts = products.map((product) => {
+      if (!seenIds.has(product.id)) {
+        seenIds.add(product.id)
+        return product
+      }
+      let suffix = 2
+      while (usedIds.has(`${product.id}-${suffix}`)) suffix += 1
+      const id = `${product.id}-${suffix}`
+      usedIds.add(id)
+      seenIds.add(id)
+      repaired = true
+      return { ...product, id }
+    })
+    if (repaired) localStorage.setItem('ske-products', JSON.stringify(nextProducts))
+  } catch (error) {
+    console.error('Could not check saved products for repeated ids:', error)
+  }
+}
+
+if (typeof window !== 'undefined' && window.localStorage) repairDuplicateProductIds()
 
 const icons = {
   grid: 'M3 3h7v7H3V3zm11 0h7v7h-7V3zM3 14h7v7H3v-7zm11 0h7v7h-7v-7z',
@@ -307,16 +337,27 @@ const initialCustomers = [
   { id: 'customer-3', name: 'Royal Constructions', phone: '9000012345', email: 'accounts@royalbuild.com', gst: '33AABCR9012C1Z8', address: 'T Nagar, Chennai', state: 'Tamil Nadu' },
 ]
 
-function invoiceBelongsToCustomer(invoice, customer) {
-  const invoiceCustomer = invoice.customer || {}
-  if (invoiceCustomer.id && customer.id && invoiceCustomer.id === customer.id) return true
+const stateByCode = {
+  '01': 'Jammu and Kashmir', '02': 'Himachal Pradesh', '03': 'Punjab', '04': 'Chandigarh', '05': 'Uttarakhand',
+  '06': 'Haryana', '07': 'Delhi', '08': 'Rajasthan', '09': 'Uttar Pradesh', '10': 'Bihar', '11': 'Sikkim',
+  '12': 'Arunachal Pradesh', '13': 'Nagaland', '14': 'Manipur', '15': 'Mizoram', '16': 'Tripura', '17': 'Meghalaya',
+  '18': 'Assam', '19': 'West Bengal', '20': 'Jharkhand', '21': 'Odisha', '22': 'Chhattisgarh', '23': 'Madhya Pradesh',
+  '24': 'Gujarat', '26': 'Dadra and Nagar Haveli and Daman and Diu', '27': 'Maharashtra', '29': 'Karnataka',
+  '30': 'Goa', '31': 'Lakshadweep', '32': 'Kerala', '33': 'Tamil Nadu', '34': 'Puducherry',
+  '35': 'Andaman and Nicobar Islands', '36': 'Telangana', '37': 'Andhra Pradesh', '38': 'Ladakh', '97': 'Other Territory',
+}
+const stateOptions = Object.entries(stateByCode).sort(([first], [second]) => first.localeCompare(second))
+const sellerStateCode = '33'
 
-  const customerPhone = String(customer.phone || customer.mobile || '').replace(/\D/g, '')
-  const invoicePhone = String(invoiceCustomer.phone || invoiceCustomer.mobile || '').replace(/\D/g, '')
-  if (customerPhone && invoicePhone) return customerPhone === invoicePhone
-  if (invoiceCustomer.id && customer.id) return false
+function findStateCode(stateName) {
+  const normalize = (value) => String(value || '').toLowerCase().replace(/[^a-z]/g, '')
+  return stateOptions.find(([, name]) => normalize(name) === normalize(stateName))?.[0] || ''
+}
 
-  return String(invoiceCustomer.name || '').trim().toLowerCase() === String(customer.name || '').trim().toLowerCase()
+// Empty when the state is not known, so the bill asks for it instead of guessing.
+function getCustomerStateCode(customer) {
+  const gstinCode = String(customer.gst || customer.gstin || '').trim().slice(0, 2)
+  return findStateCode(customer.state) || (stateByCode[gstinCode] ? gstinCode : '')
 }
 
 function createNextCustomerCode(customers) {
@@ -359,27 +400,11 @@ async function syncProductStockToFirestore(products, quantities) {
   await Promise.all(updates)
 }
 
-function CustomerManagement() {
+function CustomerManagement({ isAdmin }) {
   const [customers, setCustomers] = useState(() => {
     const saved = localStorage.getItem('ske-customers')
     if (!saved) return initialCustomers
     try { return JSON.parse(saved) } catch { return initialCustomers }
-  })
-  const [invoices, setInvoices] = useState(() => {
-    try {
-      const saved = JSON.parse(localStorage.getItem('ske-invoices') || '[]')
-      return Array.isArray(saved) ? saved : []
-    } catch {
-      return []
-    }
-  })
-  const [products, setProducts] = useState(() => {
-    try {
-      const saved = JSON.parse(localStorage.getItem('ske-products') || 'null')
-      return Array.isArray(saved) ? saved : initialProducts
-    } catch {
-      return initialProducts
-    }
   })
   const [deletedCustomers, setDeletedCustomers] = useState(() => {
     try {
@@ -435,14 +460,6 @@ function CustomerManagement() {
   }, [customers])
 
   useEffect(() => {
-    localStorage.setItem('ske-invoices', JSON.stringify(invoices))
-  }, [invoices])
-
-  useEffect(() => {
-    localStorage.setItem('ske-products', JSON.stringify(products))
-  }, [products])
-
-  useEffect(() => {
     localStorage.setItem('ske-deleted-customers', JSON.stringify(deletedCustomers))
   }, [deletedCustomers])
 
@@ -491,11 +508,7 @@ function CustomerManagement() {
   }
 
   async function deleteCustomer(customer) {
-    const linkedInvoices = invoices.filter((invoice) => invoiceBelongsToCustomer(invoice, customer))
-    const billNotice = linkedInvoices.length
-      ? ` This will also remove ${linkedInvoices.length} related bill${linkedInvoices.length === 1 ? '' : 's'} and restore their sold stock.`
-      : ''
-    if (!window.confirm(`Delete ${customer.name}?${billNotice}`)) return
+    if (!window.confirm(`Delete ${customer.name}? Their bills are kept in Bill History.`)) return
 
     setError('')
     setDeletedCustomers((current) => [{
@@ -504,28 +517,12 @@ function CustomerManagement() {
       customer: { ...customer },
     }, ...current])
     setCustomers((current) => current.filter((item) => item.id !== customer.id))
-    setInvoices((current) => current.filter((invoice) => !invoiceBelongsToCustomer(invoice, customer)))
-    const restoredQuantities = getBillStockRestoration(linkedInvoices)
-    const restoredProducts = addRestoredStock(products, restoredQuantities)
-    setProducts(restoredProducts)
-    try {
-      await syncProductStockToFirestore(restoredProducts, restoredQuantities)
-    } catch {
-      setError('Customer, bills, and local inventory were updated, but Firestore stock could not be synchronized.')
-    }
 
     if (isFirebaseConfigured && db && !customer.id.startsWith('local-customer-')) {
       try {
-        const remoteInvoices = await getDocs(query(
-          collection(db, 'invoices'),
-          where('customer.id', '==', customer.id),
-        ))
-        await Promise.all(remoteInvoices.docs.map((invoiceDocument) =>
-          deleteDoc(doc(db, 'invoices', invoiceDocument.id)),
-        ))
         await deleteDoc(doc(db, 'customers', customer.id))
       } catch {
-        setError('Customer, bills, and inventory were updated locally, but Firestore could not be fully synchronized.')
+        setError('Customer was deleted locally, but Firestore could not be synchronized.')
       }
     }
   }
@@ -553,39 +550,12 @@ function CustomerManagement() {
     setDeletedCustomers((current) => current.filter((item) => item.archiveId !== archivedCustomer.archiveId))
   }
 
-  async function removeDeletedCustomer(archivedCustomer) {
+  function removeDeletedCustomer(archivedCustomer) {
+    if (!isAdmin) return
     const customer = archivedCustomer.customer
-    if (!window.confirm(`Permanently remove ${customer.name} and related records from all modules?`)) return
+    if (!window.confirm(`Permanently remove ${customer.name}'s details? Their bills are kept in Bill History.`)) return
     setError('')
-
-    if (isFirebaseConfigured && db && !customer.id.startsWith('local-customer-')) {
-      try {
-        const remoteInvoices = await getDocs(query(
-          collection(db, 'invoices'),
-          where('customer.id', '==', customer.id),
-        ))
-        await Promise.all(remoteInvoices.docs.map((invoiceDocument) =>
-          deleteDoc(doc(db, 'invoices', invoiceDocument.id)),
-        ))
-        await deleteDoc(doc(db, 'customers', customer.id))
-      } catch {
-        setError('Could not permanently remove this customer from Firestore. The deleted-customer entry remains so you can retry.')
-        return
-      }
-    }
-
-    const remainingInvoices = invoices.filter((invoice) => !invoiceBelongsToCustomer(invoice, customer))
-    const remainingCustomers = customers.filter((item) =>
-      !invoiceBelongsToCustomer({ customer: item }, customer),
-    )
-    const remainingDeletedCustomers = deletedCustomers.filter((item) => item.archiveId !== archivedCustomer.archiveId)
-
-    setInvoices(remainingInvoices)
-    setCustomers(remainingCustomers)
-    setDeletedCustomers(remainingDeletedCustomers)
-    localStorage.setItem('ske-invoices', JSON.stringify(remainingInvoices))
-    localStorage.setItem('ske-customers', JSON.stringify(remainingCustomers))
-    localStorage.setItem('ske-deleted-customers', JSON.stringify(remainingDeletedCustomers))
+    setDeletedCustomers((current) => current.filter((item) => item.archiveId !== archivedCustomer.archiveId))
   }
 
   const filtered = customers.filter((customer) =>
@@ -620,7 +590,7 @@ function CustomerManagement() {
           </button>}
         </div>
         {error && <p className="inventory-error" role="alert">{error}</p>}
-        {showDeletedCustomers && <p className="inventory-error">Restore returns the customer details only. Bills removed when the customer was deleted are not restored.</p>}
+        {showDeletedCustomers && <p className="inventory-error">Restore returns the customer details. Bills are always kept in Bill History, even after a customer is deleted.</p>}
         <div className="table-wrap">
           <table className="inventory-table customer-table">
             <thead><tr>
@@ -652,7 +622,7 @@ function CustomerManagement() {
                   <td>{new Date(archivedAt).toLocaleDateString()}</td>
                   <td><div className="row-actions">
                     <button type="button" onClick={() => restoreDeletedCustomer({ archiveId, customer })}>Restore</button>
-                    <button type="button" className="delete" onClick={() => removeDeletedCustomer({ archiveId, customer })}>Remove</button>
+                    {isAdmin && <button type="button" className="delete" onClick={() => removeDeletedCustomer({ archiveId, customer })}>Remove</button>}
                   </div></td>
                 </tr>
               ))}
@@ -677,7 +647,7 @@ function CustomerManagement() {
                 <label>Phone Number<input name="phone" defaultValue={editing?.phone || ''} required /></label>
                 <label>Email<input name="email" type="email" defaultValue={editing?.email || ''} /></label>
                 <label>GST Number<input name="gst" defaultValue={editing?.gst || ''} placeholder="33AAAAA0000A1Z5" /></label>
-                <label>State<input name="state" defaultValue={editing?.state || 'Tamil Nadu'} /></label>
+                <label>State<select name="state" defaultValue={editing ? stateByCode[getCustomerStateCode(editing)] || '' : stateByCode[sellerStateCode]}><option value="">Select state</option>{stateOptions.map(([code, name]) => <option key={code} value={name}>{name}</option>)}</select></label>
                 <label>Address<input name="address" defaultValue={editing?.address || ''} /></label>
               </div>
               {error && <p className="form-error">{error}</p>}
@@ -697,8 +667,9 @@ const formatCurrency = (value) => `₹${Number(value || 0).toLocaleString('en-IN
 const formatBillCurrency = (value) => `₹${Number(value || 0).toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`
 
 function amountInWords(value) {
-  const number = Math.round(Number(value || 0))
-  if (number === 0) return 'Rupees Zero only.'
+  const totalPaise = Math.round(roundMoney(value) * 100)
+  const number = Math.floor(totalPaise / 100)
+  const paise = totalPaise % 100
 
   const ones = ['', 'One', 'Two', 'Three', 'Four', 'Five', 'Six', 'Seven', 'Eight', 'Nine', 'Ten', 'Eleven', 'Twelve', 'Thirteen', 'Fourteen', 'Fifteen', 'Sixteen', 'Seventeen', 'Eighteen', 'Nineteen']
   const tens = ['', '', 'Twenty', 'Thirty', 'Forty', 'Fifty', 'Sixty', 'Seventy', 'Eighty', 'Ninety']
@@ -713,16 +684,13 @@ function amountInWords(value) {
     return `${ones[Math.floor(amount / 100)]} Hundred${amount % 100 ? ` ${belowHundred(amount % 100)}` : ''}`
   }
 
-  let words = ''
-  const crores = Math.floor(number / 10000000)
-  const lakhs = Math.floor((number % 10000000) / 100000)
-  const thousands = Math.floor((number % 100000) / 1000)
-  const remainder = number % 1000
-  if (crores) words += `${belowHundred(crores)} Crore `
-  if (lakhs) words += `${belowHundred(lakhs)} Lakh `
-  if (thousands) words += `${belowHundred(thousands)} Thousand `
-  if (remainder) words += belowThousand(remainder)
-  return `Rupees ${words.trim()} only.`
+  function wholeNumber(amount) {
+    if (amount < 1000) return belowThousand(amount)
+    const [size, name] = amount >= 10000000 ? [10000000, 'Crore'] : amount >= 100000 ? [100000, 'Lakh'] : [1000, 'Thousand']
+    return `${wholeNumber(Math.floor(amount / size))} ${name} ${wholeNumber(amount % size)}`.trim()
+  }
+
+  return `Rupees ${wholeNumber(number) || 'Zero'}${paise ? ` and ${belowHundred(paise)} Paise` : ''} only.`
 }
 
 function BillingSystem() {
@@ -1168,7 +1136,58 @@ function loadCompanyDetails() {
   }
 }
 
+const invoiceCountersKey = 'ske-invoice-counters'
+
+// April to March, for example '26-27'.
+function getFinancialYear(date) {
+  const startYear = date.getMonth() >= 3 ? date.getFullYear() : date.getFullYear() - 1
+  return `${String(startYear).slice(-2)}-${String(startYear + 1).slice(-2)}`
+}
+
+function loadInvoiceCounters() {
+  const counters = JSON.parse(localStorage.getItem(invoiceCountersKey) || '{}')
+  return counters && typeof counters === 'object' && !Array.isArray(counters) ? counters : {}
+}
+
+// Consecutive numbers per financial year, such as SKE-26-27-0001 (GST allows at
+// most 16 characters). The last number is stored, so a removed bill's number is never reused.
+function issueInvoiceNumber(isGstBill, date, invoices) {
+  const series = `${isGstBill ? 'SKE' : 'BOS'}-${getFinancialYear(date)}`
+  const counters = loadInvoiceCounters()
+  const highestSaved = invoices.reduce((highest, invoice) => {
+    const number = String(invoice.number || '')
+    const sequence = number.startsWith(`${series}-`) ? Number(number.slice(series.length + 1)) : 0
+    return Number.isInteger(sequence) ? Math.max(highest, sequence) : highest
+  }, 0)
+  const next = Math.max(Number(counters[series]) || 0, highestSaved) + 1
+  localStorage.setItem(invoiceCountersKey, JSON.stringify({ ...counters, [series]: next }))
+  return `${series}-${String(next).padStart(4, '0')}`
+}
+
+function roundMoney(value) {
+  return Math.round((Number(value || 0) + Number.EPSILON) * 100) / 100
+}
+
+function getInvoicePaid(invoice) {
+  if (Array.isArray(invoice.payments)) {
+    return roundMoney(invoice.payments.reduce((sum, payment) => sum + Number(payment.amount || 0), 0))
+  }
+  return invoice.status === 'Paid' ? roundMoney(invoice.grandTotal) : 0
+}
+
+function getInvoiceBalance(invoice) {
+  return Math.max(0, roundMoney(roundMoney(invoice.grandTotal) - getInvoicePaid(invoice)))
+}
+
+function withInvoicePayments(invoice, payments) {
+  const updated = { ...invoice, payments }
+  const status = getInvoiceBalance(updated) === 0 ? 'Paid' : getInvoicePaid(updated) > 0 ? 'Partial' : 'Pending'
+  return { ...updated, status }
+}
+
 function BillDocument({ invoice, companyDetails, qrDataUrl }) {
+  const isGstBill = invoice.taxType === 'GST'
+  const placeCode = findStateCode(invoice.placeOfSupply)
   return (
     <div className="simple-bill-preview">
       <div className="simple-bill-topline">
@@ -1181,7 +1200,7 @@ function BillDocument({ invoice, companyDetails, qrDataUrl }) {
         <p>{companyDetails.address}</p>
         <p>Phone / WhatsApp: {companyDetails.phone} | Email: {companyDetails.email}</p>
         <p><strong>Seller GSTIN: {companyDetails.gstin}</strong></p>
-        <h3>TAX INVOICE</h3>
+        <h3>{isGstBill ? 'TAX INVOICE' : 'BILL OF SUPPLY'}</h3>
       </header>
       <section className="simple-bill-meta">
         <div>
@@ -1191,7 +1210,8 @@ function BillDocument({ invoice, companyDetails, qrDataUrl }) {
           <p>Mobile: {invoice.customer?.mobile || invoice.customer?.phone || '-'}</p>
           <p>Email: {invoice.customer?.email || '-'}</p>
           <p>Buyer GSTIN: {invoice.customer?.gst || invoice.customer?.gstin || '-'}</p>
-          <p>Supply Type: {invoice.supplyType === 'inter' || invoice.igst ? 'Inter State - IGST' : 'Within State - CGST + SGST'}</p>
+          {placeCode && <p>Place of Supply: {stateByCode[placeCode]} ({placeCode})</p>}
+          {isGstBill && <p>Supply Type: {invoice.supplyType === 'inter' || invoice.igst ? 'Inter State - IGST' : 'Within State - CGST + SGST'}</p>}
         </div>
         <div className="simple-bill-reference">
           <p><strong>Invoice No:</strong> {invoice.number}</p>
@@ -1200,14 +1220,14 @@ function BillDocument({ invoice, companyDetails, qrDataUrl }) {
         </div>
       </section>
       <table className="simple-bill-items">
-        <thead><tr><th>Item No</th><th>Item description</th><th>HSN Code</th><th>Qty</th><th>Rate</th><th>Discount</th><th>GST Rate</th><th>Amount</th></tr></thead>
+        <thead><tr><th>Item No</th><th>Item description</th><th>HSN Code</th><th>Qty</th><th>Rate</th><th>Discount</th>{isGstBill && <th>GST Rate</th>}<th>Amount</th></tr></thead>
         <tbody>{invoice.items?.map((item, index) => {
           const taxable = Math.max(0, item.quantity * item.rate - Number(item.discount || 0))
           const tax = invoice.taxType === 'GST' ? taxable * Number(item.gst || 0) / 100 : 0
           return (
             <tr key={`${item.productId}-${index}`}>
               <td>{index + 1}</td><td>{item.name}</td><td>{item.hsn || '-'}</td><td>{item.quantity}</td>
-              <td>{formatBillCurrency(item.rate)}</td><td>{formatBillCurrency(item.discount || 0)}</td><td>{item.gst || 0}%</td>
+              <td>{formatBillCurrency(item.rate)}</td><td>{formatBillCurrency(item.discount || 0)}</td>{isGstBill && <td>{item.gst || 0}%</td>}
               <td>{formatBillCurrency(taxable + tax)}</td>
             </tr>
           )
@@ -1223,11 +1243,13 @@ function BillDocument({ invoice, companyDetails, qrDataUrl }) {
           {companyDetails.ifsc && <p>IFSC: {companyDetails.ifsc}</p>}
           <p>UPI ID: {import.meta.env.VITE_UPI_ID || companyDetails.upiId}</p>
           <p>Payment Status: {invoice.status || 'Pending'}</p>
+          {invoice.status === 'Partial' && <p>Paid: {formatBillCurrency(getInvoicePaid(invoice))} | Balance: {formatBillCurrency(getInvoiceBalance(invoice))}</p>}
           <p>Thank you for your business.</p>
         </div>
         <div className="simple-bill-totals">
           <div><span>Subtotal:</span><strong>{formatBillCurrency(invoice.grossSubtotal ?? invoice.subtotal)}</strong></div>
           <div><span>Discount:</span><strong>{formatBillCurrency(invoice.discount || 0)}</strong></div>
+          {isGstBill && <div><span>Taxable Value:</span><strong>{formatBillCurrency(invoice.subtotal)}</strong></div>}
           {invoice.taxType === 'GST' && invoice.supplyType === 'inter'
             ? <div><span>IGST:</span><strong>{formatBillCurrency(invoice.igst)}</strong></div>
             : invoice.taxType === 'GST'
@@ -1236,7 +1258,8 @@ function BillDocument({ invoice, companyDetails, qrDataUrl }) {
           <div className="simple-bill-grand"><span>Grand Total:</span><strong>{formatBillCurrency(invoice.grandTotal)}</strong></div>
         </div>
       </section>
-      {qrDataUrl && <div className="simple-bill-qr"><img src={qrDataUrl} alt="Payment QR" /><span>Scan to pay</span></div>}
+      {qrDataUrl && getInvoiceBalance(invoice) > 0 && <div className="simple-bill-qr"><img src={qrDataUrl} alt="Payment QR" /><span>Scan to pay</span></div>}
+      <div className="simple-bill-signature"><span>For {companyDetails.name}</span><strong>Authorised Signatory</strong></div>
       <footer className="simple-bill-footer">{companyDetails.invoiceFooter}</footer>
     </div>
   )
@@ -1316,7 +1339,14 @@ function CompanySettings() {
     if (!window.confirm('Restore this backup? Matching application data will be replaced.')) return
 
     try {
+      // Never move invoice numbers backwards when an older backup is restored.
+      const currentCounters = loadInvoiceCounters()
       entries.forEach(([key, value]) => localStorage.setItem(key, value))
+      const restoredCounters = loadInvoiceCounters()
+      Object.entries(currentCounters).forEach(([series, number]) => {
+        restoredCounters[series] = Math.max(Number(restoredCounters[series]) || 0, Number(number) || 0)
+      })
+      localStorage.setItem(invoiceCountersKey, JSON.stringify(restoredCounters))
       setMessage('Backup restored. Reloading application data...')
       window.setTimeout(() => window.location.reload(), 700)
     } catch {
@@ -1437,7 +1467,7 @@ function PurchaseManagement() {
   })
   const [supplierId, setSupplierId] = useState('')
   const [invoiceNumber, setInvoiceNumber] = useState('')
-  const [purchaseDate, setPurchaseDate] = useState('2026-12-19')
+  const [purchaseDate, setPurchaseDate] = useState(getLocalDateInputValue)
   const [gstEnabled, setGstEnabled] = useState(true)
   const [paymentMode, setPaymentMode] = useState('Cash')
   const [paidAmount, setPaidAmount] = useState(0)
@@ -1573,14 +1603,14 @@ function PurchaseManagement() {
 
     setProducts((current) => {
       const next = [...current]
-      validItems.forEach((item) => {
+      validItems.forEach((item, itemIndex) => {
         const quantity = Number(item.quantity || 0)
         const index = next.findIndex((product) => product.name.toLowerCase() === item.name.trim().toLowerCase())
         if (index >= 0) {
           next[index] = { ...next[index], stock: Number(next[index].stock || 0) + quantity, purchasePrice: Number(item.rate || next[index].purchasePrice || 0), hsn: item.hsn || next[index].hsn || '' }
         } else {
           next.push({
-            id: `product-${Date.now()}-${index}`,
+            id: `product-${purchase.id.slice('purchase-'.length)}-${itemIndex}`,
             name: item.name.trim(),
             sku: item.sku.trim(),
             hsn: item.hsn.trim(),
@@ -1748,18 +1778,6 @@ function PurchaseManagement() {
   )
 }
 
-const stateByCode = {
-  '33': 'Tamil Nadu',
-  '29': 'Karnataka',
-  '32': 'Kerala',
-  '27': 'Maharashtra',
-  '07': 'Delhi',
-  '24': 'Gujarat',
-  '09': 'Uttar Pradesh',
-  '36': 'Telangana',
-  '37': 'Andhra Pradesh',
-}
-
 const initialSuppliers = [
   { id: 'supplier-1', name: 'Sephagin Camphors', contact: '', mobile: '', whatsapp: '', email: '', gstin: '', stateCode: '33', state: 'Tamil Nadu', pin: '', openingBalance: 0, terms: 'e.g. 30 days', address: '' },
 ]
@@ -1871,7 +1889,7 @@ function SupplierManagement() {
             <label>GSTIN (15 characters)<input value={form.gstin} maxLength="15" onChange={(event) => updateField('gstin', event.target.value)} placeholder="33ABCDE1234F1Z5" /></label>
             <label>State
               <select value={form.stateCode} onChange={(event) => updateField('stateCode', event.target.value)}>
-                {Object.entries(stateByCode).map(([code, state]) => <option key={code} value={code}>{code} - {state}</option>)}
+                {stateOptions.map(([code, state]) => <option key={code} value={code}>{code} - {state}</option>)}
               </select>
             </label>
             <label>PIN code<input value={form.pin} onChange={(event) => updateField('pin', event.target.value)} /></label>
@@ -2617,7 +2635,8 @@ function BillPreparation() {
   const [selectedCustomerId, setSelectedCustomerId] = useState('new')
   const [buyer, setBuyer] = useState({ name: '', mobile: '', email: '', gstin: '', address: '' })
   const [gstEnabled, setGstEnabled] = useState(true)
-  const [supplyType, setSupplyType] = useState('intra')
+  const [placeOfSupply, setPlaceOfSupply] = useState(sellerStateCode)
+  const supplyType = placeOfSupply && placeOfSupply !== sellerStateCode ? 'inter' : 'intra'
   const [lines, setLines] = useState([])
   const [draftLine, setDraftLine] = useState({ productId: '', quantity: 1, discount: 0 })
   const [qrDataUrl, setQrDataUrl] = useState('')
@@ -2679,7 +2698,7 @@ function BillPreparation() {
     setSelectedCustomerId(id)
     if (id === 'new') {
       setBuyer({ name: '', mobile: '', email: '', gstin: '', address: '' })
-      setSupplyType('intra')
+      setPlaceOfSupply(sellerStateCode)
       return
     }
 
@@ -2692,7 +2711,13 @@ function BillPreparation() {
       gstin: customer.gst || customer.gstin || '',
       address: customer.address || '',
     })
-    setSupplyType(customer.state && customer.state.toLowerCase() !== 'tamil nadu' ? 'inter' : 'intra')
+    setPlaceOfSupply(getCustomerStateCode(customer))
+  }
+
+  function updateBuyerGstin(value) {
+    setBuyer((current) => ({ ...current, gstin: value }))
+    const code = value.trim().slice(0, 2)
+    if (stateByCode[code]) setPlaceOfSupply(code)
   }
 
   function startNewBill() {
@@ -2704,7 +2729,7 @@ function BillPreparation() {
     setLines([])
     setDraftLine({ productId: '', quantity: 1, discount: 0 })
     setGstEnabled(true)
-    setSupplyType('intra')
+    setPlaceOfSupply(sellerStateCode)
     setGeneratedBill(null)
     setPreview(null)
     setError('')
@@ -2722,8 +2747,11 @@ function BillPreparation() {
       setError('Select a product and enter a valid quantity.')
       return
     }
-    if (quantity > Number(product.stock || 0)) {
-      setError(`Only ${product.stock || 0} units available for ${product.name}`)
+    const alreadyOnBill = lines
+      .filter((line) => line.productId === product.id)
+      .reduce((sum, line) => sum + Number(line.quantity || 0), 0)
+    if (alreadyOnBill + quantity > Number(product.stock || 0)) {
+      setError(`Only ${product.stock || 0} units available for ${product.name}${alreadyOnBill ? ` (${alreadyOnBill} already on this bill)` : ''}`)
       return
     }
 
@@ -2753,7 +2781,8 @@ function BillPreparation() {
     }
     return result
   }, { subtotal: 0, discount: 0, taxable: 0, cgst: 0, sgst: 0, igst: 0 })
-  totals.total = totals.taxable + totals.cgst + totals.sgst + totals.igst
+  Object.keys(totals).forEach((key) => { totals[key] = roundMoney(totals[key]) })
+  totals.total = roundMoney(totals.taxable + totals.cgst + totals.sgst + totals.igst)
 
   useEffect(() => {
     const upiId = import.meta.env.VITE_UPI_ID || companyDetails.upiId
@@ -2774,6 +2803,14 @@ function BillPreparation() {
       setError('Add at least one product.')
       return
     }
+    if (!placeOfSupply) {
+      setError('Select the Place of Supply for this customer.')
+      return
+    }
+    if (gstEnabled && (!companyDetails.gstin.trim() || !companyDetails.address.trim())) {
+      setError('A GST bill needs your Seller GSTIN and address. An administrator must fill them in Settings first.')
+      return
+    }
 
     try {
       const validLines = lines.filter((line) => line.productId)
@@ -2781,7 +2818,10 @@ function BillPreparation() {
         const product = products.find((entry) => entry.id === line.productId)
         const quantity = Number(line.quantity || 0)
         const discount = Number(line.discount || 0)
-        if (quantity > Number(product?.stock || 0)) {
+        const billedQuantity = validLines
+          .filter((entry) => entry.productId === line.productId)
+          .reduce((sum, entry) => sum + Number(entry.quantity || 0), 0)
+        if (billedQuantity > Number(product?.stock || 0)) {
           throw new Error(`Only ${product?.stock || 0} units available for ${product?.name}`)
         }
         return {
@@ -2798,7 +2838,7 @@ function BillPreparation() {
       const date = new Date(now)
       const invoice = {
         id: `invoice-${now}`,
-        number: `SKE-${date.getFullYear()}-${String(now).slice(-8)}`,
+        number: issueInvoiceNumber(gstEnabled, date, invoices),
         date: date.toLocaleDateString('en-IN'),
         time: date.toLocaleTimeString('en-IN', { hour: '2-digit', minute: '2-digit' }),
         customer: {
@@ -2807,7 +2847,7 @@ function BillPreparation() {
           mobile: buyer.mobile.trim(),
           gst: buyer.gstin.trim().toUpperCase(),
         },
-        placeOfSupply: supplyType === 'inter' ? 'Other State' : 'Tamil Nadu',
+        placeOfSupply: stateByCode[placeOfSupply],
         taxType: gstEnabled ? 'GST' : 'Non-GST',
         supplyType,
         gstOn: gstEnabled,
@@ -2819,7 +2859,7 @@ function BillPreparation() {
         cgst: totals.cgst,
         sgst: totals.sgst,
         igst: totals.igst,
-        totalTax: totals.cgst + totals.sgst + totals.igst,
+        totalTax: roundMoney(totals.cgst + totals.sgst + totals.igst),
         grandTotal: totals.total,
         status: 'Pending',
         paymentMethod: 'UPI',
@@ -2845,7 +2885,7 @@ function BillPreparation() {
         email: buyer.email.trim(),
         gst: buyer.gstin.trim().toUpperCase(),
         address: buyer.address.trim(),
-        state: supplyType === 'inter' ? 'Other State' : 'Tamil Nadu',
+        state: stateByCode[getCustomerStateCode(existingCustomer || {})] || stateByCode[placeOfSupply],
       }
       const savedCustomer = existingCustomer
         ? { ...existingCustomer, ...customerData }
@@ -2887,6 +2927,7 @@ function BillPreparation() {
       setLines([])
       setDraftLine({ productId: '', quantity: 1, discount: 0 })
       setSelectedCustomerId('new')
+      setPlaceOfSupply(sellerStateCode)
       setBuyer({ name: '', mobile: '', email: '', gstin: '', address: '' })
     } catch (billError) {
       setError(billError.message)
@@ -2974,7 +3015,7 @@ function BillPreparation() {
             {selectedCustomerId === 'new' && <label>Customer name *<input value={buyer.name} onChange={(event) => setBuyer((current) => ({ ...current, name: event.target.value }))} /></label>}
             <label>Mobile / WhatsApp number (with country code)<input value={buyer.mobile} onChange={(event) => setBuyer((current) => ({ ...current, mobile: event.target.value }))} placeholder="91XXXXXXXXXX" readOnly={selectedCustomerId !== 'new'} /></label>
             <label>Email<input type="email" value={buyer.email} onChange={(event) => setBuyer((current) => ({ ...current, email: event.target.value }))} readOnly={selectedCustomerId !== 'new'} /></label>
-            <label>Buyer GSTIN (optional)<input value={buyer.gstin} onChange={(event) => setBuyer((current) => ({ ...current, gstin: event.target.value }))} placeholder="Buyer GSTIN" readOnly={selectedCustomerId !== 'new'} /></label>
+            <label>Buyer GSTIN (optional)<input value={buyer.gstin} onChange={(event) => updateBuyerGstin(event.target.value)} placeholder="Buyer GSTIN" readOnly={selectedCustomerId !== 'new'} /></label>
             <label className="bill-address">Address<textarea value={buyer.address} onChange={(event) => setBuyer((current) => ({ ...current, address: event.target.value }))} readOnly={selectedCustomerId !== 'new'} /></label>
           </>}
         </div>
@@ -2983,7 +3024,7 @@ function BillPreparation() {
       <article className="panel bill-items-panel">
         <div className="bill-items-options">
           <label className="bill-gst-check"><input type="checkbox" checked={gstEnabled} onChange={(event) => setGstEnabled(event.target.checked)} /> Apply GST for this invoice (uncheck for non-GST bill)</label>
-          <label>Supply Type / விற்பனை முறை<select value={supplyType} onChange={(event) => setSupplyType(event.target.value)}><option value="intra">Within State - Tamil Nadu (CGST + SGST)</option><option value="inter">Other State - IGST</option></select></label>
+          <label>Place of Supply / விற்பனை இடம்{placeOfSupply && gstEnabled ? ` (${supplyType === 'inter' ? 'IGST' : 'CGST + SGST'})` : ''}<select value={placeOfSupply} onChange={(event) => setPlaceOfSupply(event.target.value)}><option value="">Select state</option>{stateOptions.map(([code, name]) => <option key={code} value={code}>{code} - {name}</option>)}</select></label>
         </div>
 
         <div className="bill-line-grid">
@@ -3125,6 +3166,9 @@ function BillHistory() {
   const [editForm, setEditForm] = useState(null)
   const [editError, setEditError] = useState('')
   const [historyError, setHistoryError] = useState('')
+  const [paymentInvoiceKey, setPaymentInvoiceKey] = useState('')
+  const [paymentForm, setPaymentForm] = useState(null)
+  const [paymentError, setPaymentError] = useState('')
 
   useEffect(() => {
     localStorage.setItem('ske-invoices', JSON.stringify(invoices))
@@ -3140,7 +3184,7 @@ function BillHistory() {
 
     const upiId = import.meta.env.VITE_UPI_ID || companyDetails.upiId
     if (!upiId) return
-    const uri = `upi://pay?pa=${encodeURIComponent(upiId)}&pn=${encodeURIComponent(companyDetails.name)}&am=${Number(invoice.grandTotal || 0).toFixed(2)}&cu=INR`
+    const uri = `upi://pay?pa=${encodeURIComponent(upiId)}&pn=${encodeURIComponent(companyDetails.name)}&am=${getInvoiceBalance(invoice).toFixed(2)}&cu=INR`
     let cancelled = false
     QRCode.toDataURL(uri, { width: 240, margin: 1 })
       .then((dataUrl) => {
@@ -3205,6 +3249,10 @@ function BillHistory() {
     if ((fromDate || toDate) && !invoiceDate) return false
     return (!fromDate || invoiceDate >= fromDate) && (!toDate || invoiceDate <= toDate)
   })
+  const paymentInvoice = paymentInvoiceKey
+    ? invoices.find((invoice) => (invoice.id || invoice.number) === paymentInvoiceKey)
+    : null
+  const filteredOutstanding = roundMoney(filteredInvoices.reduce((total, invoice) => total + getInvoiceBalance(invoice), 0))
   const filteredTotal = filteredInvoices.reduce((total, invoice) => total + Number(invoice.grandTotal || 0), 0)
 
   function printBill(invoice) {
@@ -3225,7 +3273,7 @@ function BillHistory() {
   }
 
   async function removeBill(invoice) {
-    if (!window.confirm(`Remove bill ${invoice.number}? Sold quantities will be restored to inventory.`)) return
+    if (!window.confirm(`Remove bill ${invoice.number}? Sold quantities will be restored to inventory. The bill number will not be used again.`)) return
     setHistoryError('')
     setInvoices((current) => current.filter((entry) => (entry.id || entry.number) !== (invoice.id || invoice.number)))
     const restoredQuantities = getBillStockRestoration([invoice])
@@ -3261,10 +3309,67 @@ function BillHistory() {
     setEditError('')
   }
 
+  function openPayments(invoice) {
+    setPaymentInvoiceKey(invoice.id || invoice.number)
+    setPaymentForm({ amount: String(getInvoiceBalance(invoice)), date: getLocalDateInputValue(), mode: 'Cash', reference: '' })
+    setPaymentError('')
+  }
+
+  async function savePayments(payments) {
+    const updated = withInvoicePayments(paymentInvoice, payments)
+    setInvoices((current) => current.map((invoice) =>
+      (invoice.id || invoice.number) === paymentInvoiceKey ? updated : invoice,
+    ))
+    setPaymentForm((current) => ({ ...current, amount: String(getInvoiceBalance(updated)), reference: '' }))
+    setPaymentError('')
+    if (isFirebaseConfigured && db && updated.id && !updated.id.startsWith('invoice-') && !updated.id.startsWith('local-')) {
+      try {
+        await updateDoc(doc(db, 'invoices', updated.id), { payments, status: updated.status })
+      } catch {
+        setPaymentError('Payment saved locally. Could not update Firestore.')
+      }
+    }
+  }
+
+  function recordPayment(event) {
+    event.preventDefault()
+    const amount = roundMoney(paymentForm.amount)
+    if (!Number.isFinite(amount) || amount <= 0) {
+      setPaymentError('Enter a payment amount greater than zero.')
+      return
+    }
+    if (amount > getInvoiceBalance(paymentInvoice)) {
+      setPaymentError(`Payment cannot exceed the bill balance of ${formatBillCurrency(getInvoiceBalance(paymentInvoice))}.`)
+      return
+    }
+    if (!paymentForm.date) {
+      setPaymentError('Select a payment date.')
+      return
+    }
+    savePayments([...(paymentInvoice.payments || []), {
+      id: `payment-${Date.now()}`,
+      amount,
+      date: paymentForm.date,
+      mode: paymentForm.mode,
+      reference: paymentForm.reference.trim(),
+      createdAt: new Date().toISOString(),
+    }])
+  }
+
+  function removePayment(payment) {
+    if (!window.confirm(`Remove this payment of ${formatBillCurrency(payment.amount)}?`)) return
+    savePayments(paymentInvoice.payments.filter((entry) => entry.id !== payment.id))
+  }
+
   function saveEdit(event) {
     event.preventDefault()
     if (!editForm.name.trim() || !editForm.date) {
       setEditError('Customer name and bill date are required.')
+      return
+    }
+    const numberYear = String(editingInvoice.number || '').match(/^(?:SKE|BOS)-(\d{2}-\d{2})-\d+$/)?.[1]
+    if (numberYear && getFinancialYear(new Date(`${editForm.date}T00:00:00`)) !== numberYear) {
+      setEditError(`Bill ${editingInvoice.number} belongs to financial year ${numberYear}. Choose a date in that year.`)
       return
     }
 
@@ -3313,12 +3418,12 @@ function BillHistory() {
           {filteredInvoices.length} bill{filteredInvoices.length === 1 ? '' : 's'} found
           {selectedCustomer ? ` for ${selectedCustomer.name || selectedCustomer.displayId}` : ''}
           {fromDate || toDate ? ` between ${fromDate || 'any date'} and ${toDate || 'any date'}` : ''}
-          {` - Total ${formatBillCurrency(filteredTotal)}`}
+          {` - Total ${formatBillCurrency(filteredTotal)} - Outstanding ${formatBillCurrency(filteredOutstanding)}`}
         </p>
         {historyError && <p className="inventory-error" role="alert">{historyError}</p>}
         <div className="table-wrap">
           <table className="bill-history-table">
-            <thead><tr><th>Invoice</th><th>Date</th><th>Customer</th><th>Mobile</th><th>Total</th><th>Actions</th></tr></thead>
+            <thead><tr><th>Invoice</th><th>Date</th><th>Customer</th><th>Mobile</th><th>Total</th><th>Balance</th><th>Status</th><th>Actions</th></tr></thead>
             <tbody>
               {filteredInvoices.map((invoice) => (
                 <tr key={invoice.id || invoice.number}>
@@ -3327,17 +3432,20 @@ function BillHistory() {
                   <td>{invoice.customer?.name || '-'}</td>
                   <td>{invoice.customer?.mobile || invoice.customer?.phone || '-'}</td>
                   <td>{formatBillCurrency(invoice.grandTotal)}</td>
+                  <td>{formatBillCurrency(getInvoiceBalance(invoice))}</td>
+                  <td><span className={invoice.status === 'Paid' ? 'status paid' : 'status pending'}>{invoice.status || 'Pending'}</span></td>
                   <td>
                     <div className="bill-history-actions">
                       <button type="button" onClick={() => printBill(invoice)}>Print</button>
                       <button type="button" onClick={() => openEdit(invoice)}>Edit</button>
-                      <button type="button" onClick={() => openPaymentQr(invoice)}>Payment QR</button>
+                      <button type="button" onClick={() => openPayments(invoice)}>Payments</button>
+                      <button type="button" disabled={getInvoiceBalance(invoice) === 0} onClick={() => openPaymentQr(invoice)}>Payment QR</button>
                       <button type="button" className="remove" onClick={() => removeBill(invoice)}>Remove</button>
                     </div>
                   </td>
                 </tr>
               ))}
-              {filteredInvoices.length === 0 && <tr><td colSpan="6" className="empty-state">{invoices.length === 0 ? 'No bills recorded yet' : 'No bills match the selected customer and date range'}</td></tr>}
+              {filteredInvoices.length === 0 && <tr><td colSpan="8" className="empty-state">{invoices.length === 0 ? 'No bills recorded yet' : 'No bills match the selected customer and date range'}</td></tr>}
             </tbody>
           </table>
         </div>
@@ -3365,9 +3473,42 @@ function BillHistory() {
             </div>
             <div className="bill-history-qr-content">
               {qrDataUrl ? <img src={qrDataUrl} alt={`Payment QR for ${qrInvoice.number}`} /> : <p>{qrError || 'Generating payment QR...'}</p>}
-              <strong>Amount: {formatBillCurrency(qrInvoice.grandTotal)}</strong>
+              <strong>Amount: {formatBillCurrency(getInvoiceBalance(qrInvoice))}</strong>
               <span>UPI ID: {import.meta.env.VITE_UPI_ID || companyDetails.upiId}</span>
             </div>
+          </section>
+        </div>
+      )}
+
+      {paymentInvoice && paymentForm && (
+        <div className="modal-backdrop" role="presentation">
+          <section className="product-modal bill-payment-modal" role="dialog" aria-modal="true" aria-labelledby="bill-payment-title">
+            <div className="modal-heading">
+              <div><span>{paymentInvoice.number} - {paymentInvoice.customer?.name}</span><h2 id="bill-payment-title">Customer Payments</h2></div>
+              <button type="button" onClick={() => setPaymentInvoiceKey('')} aria-label="Close">×</button>
+            </div>
+            <form onSubmit={recordPayment}>
+              <p className="bill-payment-summary">
+                Total {formatBillCurrency(paymentInvoice.grandTotal)} | Paid {formatBillCurrency(getInvoicePaid(paymentInvoice))} | <strong>Balance {formatBillCurrency(getInvoiceBalance(paymentInvoice))}</strong>
+              </p>
+              {(paymentInvoice.payments || []).map((payment) => (
+                <p key={payment.id} className="bill-payment-entry">
+                  <span>{formatInvoiceDate(payment.date)} - {payment.mode}{payment.reference ? ` (${payment.reference})` : ''} - {formatBillCurrency(payment.amount)}</span>
+                  <button type="button" onClick={() => removePayment(payment)}>Remove</button>
+                </p>
+              ))}
+              {getInvoiceBalance(paymentInvoice) > 0 && <div className="form-grid">
+                <label>Amount ₹<input type="number" min="0.01" step="0.01" value={paymentForm.amount} onChange={(event) => setPaymentForm((current) => ({ ...current, amount: event.target.value }))} required /></label>
+                <label>Payment Date<input type="date" value={paymentForm.date} onChange={(event) => setPaymentForm((current) => ({ ...current, date: event.target.value }))} required /></label>
+                <label>Mode<select value={paymentForm.mode} onChange={(event) => setPaymentForm((current) => ({ ...current, mode: event.target.value }))}><option>Cash</option><option>UPI</option><option>Bank Transfer</option><option>Cheque</option></select></label>
+                <label>Reference<input value={paymentForm.reference} onChange={(event) => setPaymentForm((current) => ({ ...current, reference: event.target.value }))} placeholder="UPI / cheque number" /></label>
+              </div>}
+              {paymentError && <p className="form-error" role="alert">{paymentError}</p>}
+              <div className="modal-actions">
+                <button type="button" onClick={() => setPaymentInvoiceKey('')}>Close</button>
+                {getInvoiceBalance(paymentInvoice) > 0 && <button type="submit" className="primary-button">Record Payment</button>}
+              </div>
+            </form>
           </section>
         </div>
       )}
@@ -3726,7 +3867,7 @@ async function chooseInvoiceFolder(savedHandle) {
 async function createInvoicePdfBlob(invoice, companyDetails) {
   const { default: html2pdf } = await import('html2pdf.js')
   const upiId = import.meta.env.VITE_UPI_ID || companyDetails.upiId
-  const qrUri = `upi://pay?pa=${encodeURIComponent(upiId)}&pn=${encodeURIComponent(companyDetails.name)}&am=${Number(invoice.grandTotal || 0).toFixed(2)}&cu=INR`
+  const qrUri = `upi://pay?pa=${encodeURIComponent(upiId)}&pn=${encodeURIComponent(companyDetails.name)}&am=${getInvoiceBalance(invoice).toFixed(2)}&cu=INR`
   const qrDataUrl = upiId ? await QRCode.toDataURL(qrUri, { width: 240, margin: 1 }) : ''
   const container = document.createElement('div')
   container.className = 'bill-pdf-render-root'
@@ -4240,7 +4381,7 @@ function Dashboard({ onLogout, user, moduleSyncError, onDismissModuleSyncError }
            active === 'Supplier Payment' ? <SupplierPaymentManagement /> :
            active === 'GST & Stock Reports' ? <GSTStockReports /> :
            active === 'Users & Roles' ? window.offlineAuth ? <OfflineUserManagement session={user} /> : <EnterpriseFeature feature={active} /> :
-           active === 'Products' ? <ProductInventory /> : active === 'Customers' ? <CustomerManagement /> : active === 'Payments' ? <BillingSystem /> : (
+           active === 'Products' ? <ProductInventory /> : active === 'Customers' ? <CustomerManagement isAdmin={isAdmin} /> : active === 'Payments' ? <BillingSystem /> : (
           <>
           <DashboardOverview onNavigate={navigateTo} />
           </>
