@@ -1176,6 +1176,7 @@ function getInvoicePaid(invoice) {
 }
 
 function getInvoiceBalance(invoice) {
+  if (invoice.cancelled) return 0
   return Math.max(0, roundMoney(roundMoney(invoice.grandTotal) - getInvoicePaid(invoice)))
 }
 
@@ -1201,6 +1202,7 @@ function BillDocument({ invoice, companyDetails, qrDataUrl }) {
         <p>Phone / WhatsApp: {companyDetails.phone} | Email: {companyDetails.email}</p>
         <p><strong>Seller GSTIN: {companyDetails.gstin}</strong></p>
         <h3>{isGstBill ? 'TAX INVOICE' : 'BILL OF SUPPLY'}</h3>
+        {invoice.cancelled && <p className="simple-bill-cancelled">CANCELLED on {new Date(invoice.cancelledAt).toLocaleDateString('en-IN')}{invoice.cancelReason ? ` - ${invoice.cancelReason}` : ''}</p>}
       </header>
       <section className="simple-bill-meta">
         <div>
@@ -2102,11 +2104,76 @@ async function saveDesktopReportFiles(reportName, csv, element) {
   })
 }
 
+function isNonGstRecord(record) {
+  return record.taxType === 'Non-GST' || record.gstEnabled === false
+}
+
+function getFinancialYearStart(dateText) {
+  const year = Number(dateText.slice(0, 4))
+  return Number(dateText.slice(5, 7)) >= 4 ? year : year - 1
+}
+
+function getBuyerGstin(invoice) {
+  return String(invoice.customer?.gst || invoice.customer?.gstin || '').trim().toUpperCase()
+}
+
+function buildHsnRows(gstInvoices) {
+  const rows = new Map()
+  gstInvoices.forEach((invoice) => {
+    const type = getBuyerGstin(invoice) ? 'B2B' : 'B2C'
+    const interState = invoice.supplyType === 'inter' || reportNumber(invoice.igst) > 0
+    ;(invoice.items || []).forEach((item) => {
+      const hsn = String(item.hsn || '').trim()
+      const rate = reportNumber(item.gst)
+      const key = `${type}|${hsn}|${rate}`
+      const row = rows.get(key) || { key, type, hsn, rate, names: new Set(), quantity: 0, taxable: 0, cgst: 0, sgst: 0, igst: 0 }
+      const taxable = Math.max(0, reportNumber(item.quantity) * reportNumber(item.rate) - reportNumber(item.discount))
+      row.names.add(item.name)
+      row.quantity += reportNumber(item.quantity)
+      row.taxable += taxable
+      if (interState) row.igst += taxable * rate / 100
+      else {
+        row.cgst += taxable * rate / 200
+        row.sgst += taxable * rate / 200
+      }
+      rows.set(key, row)
+    })
+  })
+  return [...rows.values()]
+    .map((row) => ({ ...row, description: [...row.names].join(', ') }))
+    .sort((a, b) => a.type.localeCompare(b.type) || a.hsn.localeCompare(b.hsn) || a.rate - b.rate)
+}
+
+// One row per number series, so every issued number, cancelled or not, is accounted for.
+function buildDocumentRows(invoices) {
+  const rows = new Map()
+  invoices.forEach((invoice) => {
+    const number = String(invoice.number || '')
+    const match = number.match(/^((?:SKE|BOS)-\d{2}-\d{2})-(\d+)$/)
+    const series = match ? match[1] : 'Older bills'
+    const sequence = match ? Number(match[2]) : 0
+    const row = rows.get(series) || { series, first: null, last: null, issued: 0, cancelled: 0 }
+    if (!row.first || sequence < row.first.sequence) row.first = { sequence, number }
+    if (!row.last || sequence > row.last.sequence) row.last = { sequence, number }
+    row.issued += 1
+    if (invoice.cancelled) row.cancelled += 1
+    rows.set(series, row)
+  })
+  return [...rows.values()]
+    .map((row) => ({
+      ...row,
+      from: row.series === 'Older bills' ? '-' : row.first.number,
+      to: row.series === 'Older bills' ? '-' : row.last.number,
+      missing: row.series === 'Older bills' ? 0 : row.last.sequence - row.first.sequence + 1 - row.issued,
+    }))
+    .sort((a, b) => a.series.localeCompare(b.series))
+}
+
 function GSTStockReports() {
   const today = getLocalDateInputValue()
-  const currentYear = Number(today.slice(0, 4))
+  const currentYear = getFinancialYearStart(today)
   const reportRef = useRef(null)
-  const [invoices] = useState(() => {
+  const [allInvoices] = useState(() => {
     try {
       const saved = JSON.parse(localStorage.getItem('ske-invoices') || '[]')
       return Array.isArray(saved) ? saved : []
@@ -2138,19 +2205,26 @@ function GSTStockReports() {
       return initialProducts
     }
   })
-  const [fromDate, setFromDate] = useState(`${currentYear}-01-01`)
+  const [fromDate, setFromDate] = useState(`${currentYear}-04-01`)
   const [toDate, setToDate] = useState(today)
-  const [appliedRange, setAppliedRange] = useState({ from: `${currentYear}-01-01`, to: today })
+  const [appliedRange, setAppliedRange] = useState({ from: `${currentYear}-04-01`, to: today })
   const [reportYear, setReportYear] = useState(String(currentYear))
   const [error, setError] = useState('')
   const [reportSaveStatus, setReportSaveStatus] = useState('')
   const [reportSaveError, setReportSaveError] = useState('')
   const [isSavingReport, setIsSavingReport] = useState(false)
 
-  const reportInvoices = invoices.filter((invoice) => {
-    const date = getReportDate(invoice)
+  const invoices = allInvoices.filter((invoice) => !invoice.cancelled)
+  const isInRange = (record) => {
+    const date = getReportDate(record)
     return date && date >= appliedRange.from && date <= appliedRange.to
-  })
+  }
+  const reportInvoices = invoices.filter(isInRange)
+  const salesRegister = reportInvoices
+    .filter((invoice) => !isNonGstRecord(invoice))
+    .sort((a, b) => getReportDate(a).localeCompare(getReportDate(b)) || String(a.number).localeCompare(String(b.number)))
+  const hsnRows = buildHsnRows(salesRegister)
+  const documentRows = buildDocumentRows(allInvoices.filter(isInRange))
   const reportPurchases = purchases.filter((purchase) => {
     const date = getReportDate(purchase)
     return date && date >= appliedRange.from && date <= appliedRange.to
@@ -2161,8 +2235,8 @@ function GSTStockReports() {
   })
   const yearOptions = [...new Set([
     currentYear,
-    ...invoices.map((invoice) => Number(getReportDate(invoice).slice(0, 4))).filter(Boolean),
-    ...purchases.map((purchase) => Number(getReportDate(purchase).slice(0, 4))).filter(Boolean),
+    ...invoices.map(getReportDate).filter(Boolean).map(getFinancialYearStart),
+    ...purchases.map(getReportDate).filter(Boolean).map(getFinancialYearStart),
   ])].sort((a, b) => b - a)
 
   function applyDateRange(event) {
@@ -2181,14 +2255,23 @@ function GSTStockReports() {
 
   function summarize(invoicesForPeriod, purchasesForPeriod, paymentsForPeriod) {
     const sales = invoicesForPeriod.reduce((total, invoice) => {
+      if (isNonGstRecord(invoice)) {
+        total.nonGst += getReportTaxable(invoice)
+        return total
+      }
       const tax = getReportTax(invoice)
       total.taxable += getReportTaxable(invoice)
       total.cgst += tax.cgst
       total.sgst += tax.sgst
       total.igst += tax.igst
       return total
-    }, { taxable: 0, cgst: 0, sgst: 0, igst: 0 })
+    }, { taxable: 0, cgst: 0, sgst: 0, igst: 0, nonGst: 0 })
     const purchaseTotals = purchasesForPeriod.reduce((total, purchase) => {
+      if (isNonGstRecord(purchase)) {
+        total.nonGst += getReportTaxable(purchase)
+        total.weight += getPurchaseWeight(purchase)
+        return total
+      }
       const tax = getReportTax(purchase)
       total.taxable += getReportTaxable(purchase)
       total.cgst += tax.cgst
@@ -2196,19 +2279,21 @@ function GSTStockReports() {
       total.igst += tax.igst
       total.weight += getPurchaseWeight(purchase)
       return total
-    }, { taxable: 0, cgst: 0, sgst: 0, igst: 0, weight: 0 })
+    }, { taxable: 0, cgst: 0, sgst: 0, igst: 0, weight: 0, nonGst: 0 })
     const paidToSuppliers = paymentsForPeriod.reduce((total, payment) => total + reportNumber(payment.amount), 0)
     return { sales, purchases: purchaseTotals, paidToSuppliers }
   }
 
   const periodSummary = summarize(reportInvoices, reportPurchases, reportPayments)
   const monthRows = Array.from({ length: 12 }, (_, index) => {
-    const monthKey = `${reportYear}-${String(index + 1).padStart(2, '0')}`
+    const calendarYear = Number(reportYear) + (index >= 9 ? 1 : 0)
+    const calendarMonth = (index + 3) % 12
+    const monthKey = `${calendarYear}-${String(calendarMonth + 1).padStart(2, '0')}`
     const monthInvoices = invoices.filter((invoice) => getReportDate(invoice).startsWith(monthKey))
     const monthPurchases = purchases.filter((purchase) => getReportDate(purchase).startsWith(monthKey))
     const monthPayments = payments.filter((payment) => getReportDate(payment).startsWith(monthKey))
     return {
-      month: new Date(Number(reportYear), index, 1).toLocaleDateString('en-IN', { month: 'long' }),
+      month: new Date(calendarYear, calendarMonth, 1).toLocaleDateString('en-IN', { month: 'long', year: 'numeric' }),
       invoiceCount: monthInvoices.length,
       purchaseCount: monthPurchases.length,
       ...summarize(monthInvoices, monthPurchases, monthPayments),
@@ -2221,6 +2306,8 @@ function GSTStockReports() {
     total.sales.cgst += row.sales.cgst
     total.sales.sgst += row.sales.sgst
     total.sales.igst += row.sales.igst
+    total.sales.nonGst += row.sales.nonGst
+    total.purchases.nonGst += row.purchases.nonGst
     total.purchases.taxable += row.purchases.taxable
     total.purchases.cgst += row.purchases.cgst
     total.purchases.sgst += row.purchases.sgst
@@ -2231,29 +2318,47 @@ function GSTStockReports() {
   }, {
     invoiceCount: 0,
     purchaseCount: 0,
-    sales: { taxable: 0, cgst: 0, sgst: 0, igst: 0 },
-    purchases: { taxable: 0, cgst: 0, sgst: 0, igst: 0, weight: 0 },
+    sales: { taxable: 0, cgst: 0, sgst: 0, igst: 0, nonGst: 0 },
+    purchases: { taxable: 0, cgst: 0, sgst: 0, igst: 0, weight: 0, nonGst: 0 },
     paidToSuppliers: 0,
   })
   const stockValue = products.reduce((total, product) =>
     total + reportNumber(product.stock) * reportNumber(product.purchasePrice),
   0)
-  const purchaseRegister = [...reportPurchases].sort((a, b) => getReportDate(a).localeCompare(getReportDate(b)))
+  const purchaseRegister = reportPurchases.filter((purchase) => !isNonGstRecord(purchase)).sort((a, b) => getReportDate(a).localeCompare(getReportDate(b)))
+
+  const financialYearLabel = (year) => `${year}-${String(Number(year) + 1).slice(-2)}`
 
   function monthlyExportRows() {
-    const headers = ['Month', 'Sales bills', 'Sales taxable', 'Sales CGST', 'Sales SGST', 'Sales IGST', 'Purchase invoices', 'Purchase taxable', 'Purchase CGST', 'Purchase SGST', 'Purchase IGST', 'Purchase weight (kg)', 'Paid to suppliers']
+    const headers = ['Month', 'Sales bills', 'Sales taxable', 'Sales CGST', 'Sales SGST', 'Sales IGST', 'Non-GST sales', 'Purchase invoices', 'Purchase taxable', 'Purchase CGST', 'Purchase SGST', 'Purchase IGST', 'Non-GST purchases', 'Purchase weight (kg)', 'Paid to suppliers']
     const rows = monthRows.map((row) => [
-      row.month, row.invoiceCount, row.sales.taxable, row.sales.cgst, row.sales.sgst, row.sales.igst,
-      row.purchaseCount, row.purchases.taxable, row.purchases.cgst, row.purchases.sgst, row.purchases.igst,
+      row.month, row.invoiceCount, row.sales.taxable, row.sales.cgst, row.sales.sgst, row.sales.igst, row.sales.nonGst,
+      row.purchaseCount, row.purchases.taxable, row.purchases.cgst, row.purchases.sgst, row.purchases.igst, row.purchases.nonGst,
       row.purchases.weight, row.paidToSuppliers,
     ])
     rows.push([
       'TOTAL YEAR', monthlyTotals.invoiceCount, monthlyTotals.sales.taxable, monthlyTotals.sales.cgst,
-      monthlyTotals.sales.sgst, monthlyTotals.sales.igst, monthlyTotals.purchaseCount,
+      monthlyTotals.sales.sgst, monthlyTotals.sales.igst, monthlyTotals.sales.nonGst, monthlyTotals.purchaseCount,
       monthlyTotals.purchases.taxable, monthlyTotals.purchases.cgst, monthlyTotals.purchases.sgst,
-      monthlyTotals.purchases.igst, monthlyTotals.purchases.weight, monthlyTotals.paidToSuppliers,
+      monthlyTotals.purchases.igst, monthlyTotals.purchases.nonGst, monthlyTotals.purchases.weight, monthlyTotals.paidToSuppliers,
     ])
-    return [headers, ...rows]
+    const period = `${appliedRange.from} to ${appliedRange.to}`
+    const allRows = [
+      [`Monthly summary - financial year ${financialYearLabel(reportYear)}`], headers, ...rows, [],
+      [`Sales GST register - ${period}`],
+      ['Date', 'Bill', 'Customer', 'GSTIN', 'Place of supply', 'Taxable', 'CGST', 'SGST', 'IGST', 'Total'],
+      ...salesRegister.map((invoice) => {
+        const tax = getReportTax(invoice)
+        return [getReportDate(invoice), invoice.number, invoice.customer?.name || '', getBuyerGstin(invoice), invoice.placeOfSupply || '', getReportTaxable(invoice), tax.cgst, tax.sgst, tax.igst, reportNumber(invoice.grandTotal)]
+      }), [],
+      [`HSN summary (sales) - ${period}`],
+      ['Type', 'HSN', 'Description', 'GST %', 'Quantity', 'Taxable', 'CGST', 'SGST', 'IGST'],
+      ...hsnRows.map((row) => [row.type, row.hsn, row.description, row.rate, row.quantity, row.taxable, row.cgst, row.sgst, row.igst]), [],
+      [`Bills issued - ${period}`],
+      ['Series', 'From', 'To', 'Issued', 'Cancelled', 'Net', 'Missing numbers'],
+      ...documentRows.map((row) => [row.series, row.from, row.to, row.issued, row.cancelled, row.issued - row.cancelled, row.missing]),
+    ]
+    return allRows.map((row) => row.map((value) => typeof value === 'number' ? roundMoney(value) : value))
   }
 
   async function saveReportArtifacts(reportName, csv) {
@@ -2280,8 +2385,9 @@ function GSTStockReports() {
   }
 
   function exportMonthlyExcel() {
-    const [headers, ...rows] = monthlyExportRows()
-    const table = `<table><thead><tr>${headers.map((value) => `<th>${value}</th>`).join('')}</tr></thead><tbody>${rows.map((row) => `<tr>${row.map((value) => `<td>${String(value)}</td>`).join('')}</tr>`).join('')}</tbody></table>`
+    const escapeHtml = (value) => String(value).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+    // Text cells are marked as text so Excel keeps leading zeros in HSN codes.
+    const table = `<table>${monthlyExportRows().map((row) => `<tr>${row.map((value) => `<td${typeof value === 'number' ? '' : ' style="mso-number-format:\'\\@\'"'}>${escapeHtml(value)}</td>`).join('')}</tr>`).join('')}</table>`
     downloadReportFile(`monthly-gst-stock-${reportYear}.xls`, `\uFEFF<html><head><meta charset="utf-8"></head><body>${table}</body></html>`, 'application/vnd.ms-excel;charset=utf-8')
     if (window.offlineFiles) {
       const csv = `\uFEFF${monthlyExportRows().map((row) => row.map(reportCsvCell).join(',')).join('\r\n')}`
@@ -2314,8 +2420,8 @@ function GSTStockReports() {
         <div className="report-card-heading">
           <h2>Monthly Summary / GST &amp; Purchase Register</h2>
           <div className="report-export-actions">
-            <label>Year<select value={reportYear} onChange={(event) => setReportYear(event.target.value)}>
-              {yearOptions.map((year) => <option key={year} value={year}>{year}</option>)}
+            <label>Financial year<select value={reportYear} onChange={(event) => setReportYear(event.target.value)}>
+              {yearOptions.map((year) => <option key={year} value={year}>{financialYearLabel(year)}</option>)}
             </select></label>
             <button type="button" className="report-export-csv" onClick={exportMonthlyCsv} disabled={isSavingReport}>Export CSV</button>
             <button type="button" className="report-export-excel" onClick={exportMonthlyExcel} disabled={isSavingReport}>Export Excel</button>
@@ -2327,31 +2433,31 @@ function GSTStockReports() {
         <div className="table-wrap">
           <table className="gst-monthly-table">
             <thead><tr>
-              <th>Month</th><th>Bills</th><th>Sales taxable</th><th>Sales CGST</th><th>Sales SGST</th><th>Sales IGST</th>
-              <th>Purchases</th><th>Purchase taxable</th><th>Purchase CGST</th><th>Purchase SGST</th><th>Purchase IGST</th>
+              <th>Month</th><th>Bills</th><th>Sales taxable</th><th>Sales CGST</th><th>Sales SGST</th><th>Sales IGST</th><th>Non-GST sales</th>
+              <th>Purchases</th><th>Purchase taxable</th><th>Purchase CGST</th><th>Purchase SGST</th><th>Purchase IGST</th><th>Non-GST purchases</th>
               <th>Purchase weight (kg)</th><th>Paid to suppliers</th>
             </tr></thead>
             <tbody>
               {monthRows.map((row) => (
                 <tr key={row.month}>
                   <td>{row.month}</td><td>{row.invoiceCount}</td><td>{formatBillCurrency(row.sales.taxable)}</td>
-                  <td>{formatBillCurrency(row.sales.cgst)}</td><td>{formatBillCurrency(row.sales.sgst)}</td><td>{formatBillCurrency(row.sales.igst)}</td>
+                  <td>{formatBillCurrency(row.sales.cgst)}</td><td>{formatBillCurrency(row.sales.sgst)}</td><td>{formatBillCurrency(row.sales.igst)}</td><td>{formatBillCurrency(row.sales.nonGst)}</td>
                   <td>{row.purchaseCount}</td><td>{formatBillCurrency(row.purchases.taxable)}</td>
-                  <td>{formatBillCurrency(row.purchases.cgst)}</td><td>{formatBillCurrency(row.purchases.sgst)}</td><td>{formatBillCurrency(row.purchases.igst)}</td>
+                  <td>{formatBillCurrency(row.purchases.cgst)}</td><td>{formatBillCurrency(row.purchases.sgst)}</td><td>{formatBillCurrency(row.purchases.igst)}</td><td>{formatBillCurrency(row.purchases.nonGst)}</td>
                   <td>{row.purchases.weight ? row.purchases.weight.toFixed(2) : '—'}</td><td>{row.paidToSuppliers ? formatBillCurrency(row.paidToSuppliers) : '—'}</td>
                 </tr>
               ))}
               <tr className="report-total-row">
-                <td>TOTAL {reportYear}</td><td>{monthlyTotals.invoiceCount}</td><td>{formatBillCurrency(monthlyTotals.sales.taxable)}</td>
-                <td>{formatBillCurrency(monthlyTotals.sales.cgst)}</td><td>{formatBillCurrency(monthlyTotals.sales.sgst)}</td><td>{formatBillCurrency(monthlyTotals.sales.igst)}</td>
+                <td>TOTAL {financialYearLabel(reportYear)}</td><td>{monthlyTotals.invoiceCount}</td><td>{formatBillCurrency(monthlyTotals.sales.taxable)}</td>
+                <td>{formatBillCurrency(monthlyTotals.sales.cgst)}</td><td>{formatBillCurrency(monthlyTotals.sales.sgst)}</td><td>{formatBillCurrency(monthlyTotals.sales.igst)}</td><td>{formatBillCurrency(monthlyTotals.sales.nonGst)}</td>
                 <td>{monthlyTotals.purchaseCount}</td><td>{formatBillCurrency(monthlyTotals.purchases.taxable)}</td>
-                <td>{formatBillCurrency(monthlyTotals.purchases.cgst)}</td><td>{formatBillCurrency(monthlyTotals.purchases.sgst)}</td><td>{formatBillCurrency(monthlyTotals.purchases.igst)}</td>
+                <td>{formatBillCurrency(monthlyTotals.purchases.cgst)}</td><td>{formatBillCurrency(monthlyTotals.purchases.sgst)}</td><td>{formatBillCurrency(monthlyTotals.purchases.igst)}</td><td>{formatBillCurrency(monthlyTotals.purchases.nonGst)}</td>
                 <td>{monthlyTotals.purchases.weight.toFixed(2)}</td><td>{formatBillCurrency(monthlyTotals.paidToSuppliers)}</td>
               </tr>
             </tbody>
           </table>
         </div>
-        <p className="report-note">Monthly figures are grouped by invoice and payment date. Scroll horizontally to view all columns.</p>
+        <p className="report-note">April to March, grouped by invoice and payment date. Cancelled bills are left out. Scroll horizontally to view all columns.</p>
       </article>
 
       <article className="panel report-card">
@@ -2366,7 +2472,57 @@ function GSTStockReports() {
             </tbody>
           </table>
         </div>
+        <p className="report-note">Not included above: non-GST sales {formatBillCurrency(periodSummary.sales.nonGst)}, non-GST purchases {formatBillCurrency(periodSummary.purchases.nonGst)}.</p>
         <p className="report-note">Input tax credit is shown as a summary only; confirm eligibility with your tax professional.</p>
+      </article>
+
+      <article className="panel report-card">
+        <h2>Sales GST Register (bill-wise)</h2>
+        <div className="table-wrap">
+          <table className="gst-register-table">
+            <thead><tr><th>Date</th><th>Customer</th><th>GSTIN</th><th>Bill</th><th>Taxable</th><th>CGST</th><th>SGST</th><th>IGST</th><th>Total</th></tr></thead>
+            <tbody>
+              {salesRegister.map((invoice) => {
+                const tax = getReportTax(invoice)
+                return <tr key={invoice.id || invoice.number}>
+                  <td>{getReportDate(invoice)}</td><td>{invoice.customer?.name || '-'}</td><td>{getBuyerGstin(invoice) || '-'}</td><td>{invoice.number}</td>
+                  <td>{formatBillCurrency(getReportTaxable(invoice))}</td><td>{formatBillCurrency(tax.cgst)}</td><td>{formatBillCurrency(tax.sgst)}</td><td>{formatBillCurrency(tax.igst)}</td><td>{formatBillCurrency(invoice.grandTotal)}</td>
+                </tr>
+              })}
+              {salesRegister.length === 0 && <tr><td colSpan="9" className="empty-state">No GST bills in this date range</td></tr>}
+            </tbody>
+          </table>
+        </div>
+      </article>
+
+      <article className="panel report-card">
+        <h2>HSN Summary (sales)</h2>
+        <div className="table-wrap">
+          <table className="gst-register-table gst-hsn-table">
+            <thead><tr><th>Type</th><th>Description</th><th>HSN</th><th>GST %</th><th>Quantity</th><th>Taxable</th><th>CGST</th><th>SGST</th><th>IGST</th></tr></thead>
+            <tbody>
+              {hsnRows.map((row) => <tr key={row.key}>
+                <td>{row.type}</td><td className="gst-hsn-description">{row.description}</td><td>{row.hsn || 'Missing'}</td><td>{row.rate}%</td><td>{roundMoney(row.quantity)}</td>
+                <td>{formatBillCurrency(row.taxable)}</td><td>{formatBillCurrency(row.cgst)}</td><td>{formatBillCurrency(row.sgst)}</td><td>{formatBillCurrency(row.igst)}</td>
+              </tr>)}
+              {hsnRows.length === 0 && <tr><td colSpan="9" className="empty-state">No GST bills in this date range</td></tr>}
+            </tbody>
+          </table>
+        </div>
+        <p className="report-note">B2B means the buyer has a GSTIN; B2C means no GSTIN. Tax is added up item by item, so it can differ from the bill totals by a few paise.</p>
+      </article>
+
+      <article className="panel report-card">
+        <h2>Bills Issued</h2>
+        <div className="table-wrap">
+          <table className="gst-summary-table">
+            <thead><tr><th>Series</th><th>From</th><th>To</th><th>Issued</th><th>Cancelled</th><th>Net</th><th>Missing numbers</th></tr></thead>
+            <tbody>
+              {documentRows.map((row) => <tr key={row.series}><td>{row.series}</td><td>{row.from}</td><td>{row.to}</td><td>{row.issued}</td><td>{row.cancelled}</td><td>{row.issued - row.cancelled}</td><td>{row.missing}</td></tr>)}
+              {documentRows.length === 0 && <tr><td colSpan="7" className="empty-state">No bills in this date range</td></tr>}
+            </tbody>
+          </table>
+        </div>
       </article>
 
       <article className="panel report-card">
@@ -2384,7 +2540,7 @@ function GSTStockReports() {
                   <td>{formatBillCurrency(purchase.total ?? getReportTaxable(purchase) + tax.cgst + tax.sgst + tax.igst)}</td>
                 </tr>
               })}
-              {purchaseRegister.length === 0 && <tr><td colSpan="9" className="empty-state">No purchases in this date range</td></tr>}
+              {purchaseRegister.length === 0 && <tr><td colSpan="9" className="empty-state">No GST purchases in this date range</td></tr>}
             </tbody>
           </table>
         </div>
@@ -3123,7 +3279,7 @@ function formatInvoiceDate(dateValue) {
   return new Date(year, month - 1, day).toLocaleDateString('en-IN')
 }
 
-function BillHistory() {
+function BillHistory({ user }) {
   const [invoices, setInvoices] = useState(() => {
     try {
       const saved = JSON.parse(localStorage.getItem('ske-invoices') || '[]')
@@ -3167,6 +3323,9 @@ function BillHistory() {
   const [editError, setEditError] = useState('')
   const [historyError, setHistoryError] = useState('')
   const [paymentInvoiceKey, setPaymentInvoiceKey] = useState('')
+  const [cancellingInvoice, setCancellingInvoice] = useState(null)
+  const [cancelReason, setCancelReason] = useState('')
+  const [cancelError, setCancelError] = useState('')
   const [paymentForm, setPaymentForm] = useState(null)
   const [paymentError, setPaymentError] = useState('')
 
@@ -3253,7 +3412,8 @@ function BillHistory() {
     ? invoices.find((invoice) => (invoice.id || invoice.number) === paymentInvoiceKey)
     : null
   const filteredOutstanding = roundMoney(filteredInvoices.reduce((total, invoice) => total + getInvoiceBalance(invoice), 0))
-  const filteredTotal = filteredInvoices.reduce((total, invoice) => total + Number(invoice.grandTotal || 0), 0)
+  const filteredTotal = filteredInvoices.reduce((total, invoice) => total + (invoice.cancelled ? 0 : Number(invoice.grandTotal || 0)), 0)
+  const cancelledCount = filteredInvoices.filter((invoice) => invoice.cancelled).length
 
   function printBill(invoice) {
     setQrDataUrl('')
@@ -3272,13 +3432,36 @@ function BillHistory() {
     setQrInvoice(invoice)
   }
 
-  async function removeBill(invoice) {
-    if (!window.confirm(`Remove bill ${invoice.number}? Sold quantities will be restored to inventory. The bill number will not be used again.`)) return
-    setHistoryError('')
-    setInvoices((current) => current.filter((entry) => (entry.id || entry.number) !== (invoice.id || invoice.number)))
+  function openCancel(invoice) {
+    setCancellingInvoice(invoice)
+    setCancelReason('')
+    setCancelError('')
+  }
+
+  // Cancelled bills stay on record so every bill number is accounted for.
+  async function cancelBill(event) {
+    event.preventDefault()
+    if (!cancelReason.trim()) {
+      setCancelError('Enter the reason for cancelling this bill.')
+      return
+    }
+    const cancellation = {
+      cancelled: true,
+      cancelledAt: new Date().toISOString(),
+      cancelledBy: user?.username || '',
+      cancelReason: cancelReason.trim(),
+      status: 'Cancelled',
+      stockDeducted: false,
+    }
+    const invoice = cancellingInvoice
     const restoredQuantities = getBillStockRestoration([invoice])
     const restoredProducts = addRestoredStock(products, restoredQuantities)
+    setHistoryError('')
+    setInvoices((current) => current.map((entry) =>
+      (entry.id || entry.number) === (invoice.id || invoice.number) ? { ...entry, ...cancellation } : entry,
+    ))
     setProducts(restoredProducts)
+    setCancellingInvoice(null)
 
     const syncErrors = []
     try {
@@ -3288,9 +3471,9 @@ function BillHistory() {
     }
     if (isFirebaseConfigured && db && invoice.id && !invoice.id.startsWith('invoice-') && !invoice.id.startsWith('local-')) {
       try {
-        await deleteDoc(doc(db, 'invoices', invoice.id))
+        await updateDoc(doc(db, 'invoices', invoice.id), cancellation)
       } catch {
-        syncErrors.push('The invoice could not be deleted from Firestore.')
+        syncErrors.push('The cancellation could not be saved to Firestore.')
       }
     }
     if (syncErrors.length) setHistoryError(`Bill and inventory were updated locally, but ${syncErrors.join(' ')}`)
@@ -3418,6 +3601,7 @@ function BillHistory() {
           {filteredInvoices.length} bill{filteredInvoices.length === 1 ? '' : 's'} found
           {selectedCustomer ? ` for ${selectedCustomer.name || selectedCustomer.displayId}` : ''}
           {fromDate || toDate ? ` between ${fromDate || 'any date'} and ${toDate || 'any date'}` : ''}
+          {cancelledCount ? ` (${cancelledCount} cancelled)` : ''}
           {` - Total ${formatBillCurrency(filteredTotal)} - Outstanding ${formatBillCurrency(filteredOutstanding)}`}
         </p>
         {historyError && <p className="inventory-error" role="alert">{historyError}</p>}
@@ -3426,21 +3610,23 @@ function BillHistory() {
             <thead><tr><th>Invoice</th><th>Date</th><th>Customer</th><th>Mobile</th><th>Total</th><th>Balance</th><th>Status</th><th>Actions</th></tr></thead>
             <tbody>
               {filteredInvoices.map((invoice) => (
-                <tr key={invoice.id || invoice.number}>
+                <tr key={invoice.id || invoice.number} className={invoice.cancelled ? 'cancelled-bill' : undefined}>
                   <td>{invoice.number}</td>
                   <td>{invoice.date || '-'}</td>
                   <td>{invoice.customer?.name || '-'}</td>
                   <td>{invoice.customer?.mobile || invoice.customer?.phone || '-'}</td>
                   <td>{formatBillCurrency(invoice.grandTotal)}</td>
                   <td>{formatBillCurrency(getInvoiceBalance(invoice))}</td>
-                  <td><span className={invoice.status === 'Paid' ? 'status paid' : 'status pending'}>{invoice.status || 'Pending'}</span></td>
+                  <td><span className={`status ${invoice.cancelled ? 'cancelled' : invoice.status === 'Paid' ? 'paid' : 'pending'}`} title={invoice.cancelReason || undefined}>{invoice.status || 'Pending'}</span></td>
                   <td>
                     <div className="bill-history-actions">
                       <button type="button" onClick={() => printBill(invoice)}>Print</button>
-                      <button type="button" onClick={() => openEdit(invoice)}>Edit</button>
-                      <button type="button" onClick={() => openPayments(invoice)}>Payments</button>
-                      <button type="button" disabled={getInvoiceBalance(invoice) === 0} onClick={() => openPaymentQr(invoice)}>Payment QR</button>
-                      <button type="button" className="remove" onClick={() => removeBill(invoice)}>Remove</button>
+                      {!invoice.cancelled && <>
+                        <button type="button" onClick={() => openEdit(invoice)}>Edit</button>
+                        <button type="button" onClick={() => openPayments(invoice)}>Payments</button>
+                        <button type="button" disabled={getInvoiceBalance(invoice) === 0} onClick={() => openPaymentQr(invoice)}>Payment QR</button>
+                        <button type="button" className="remove" onClick={() => openCancel(invoice)}>Cancel Bill</button>
+                      </>}
                     </div>
                   </td>
                 </tr>
@@ -3449,7 +3635,7 @@ function BillHistory() {
             </tbody>
           </table>
         </div>
-        <p className="bill-history-note">Edit and Remove are available to the administrator. Removing a bill restores its sold quantities to inventory.</p>
+        <p className="bill-history-note">Edit and Cancel Bill are available to the administrator. A cancelled bill stays on record with its number, its stock is returned, and it is left out of sales and GST totals.</p>
       </article>
 
       {previewInvoice && (
@@ -3476,6 +3662,30 @@ function BillHistory() {
               <strong>Amount: {formatBillCurrency(getInvoiceBalance(qrInvoice))}</strong>
               <span>UPI ID: {import.meta.env.VITE_UPI_ID || companyDetails.upiId}</span>
             </div>
+          </section>
+        </div>
+      )}
+
+      {cancellingInvoice && (
+        <div className="modal-backdrop" role="presentation">
+          <section className="product-modal bill-cancel-modal" role="dialog" aria-modal="true" aria-labelledby="bill-cancel-title">
+            <div className="modal-heading">
+              <div><span>{cancellingInvoice.number} - {cancellingInvoice.customer?.name}</span><h2 id="bill-cancel-title">Cancel Bill</h2></div>
+              <button type="button" onClick={() => setCancellingInvoice(null)} aria-label="Close">×</button>
+            </div>
+            <form onSubmit={cancelBill}>
+              <p className="bill-payment-summary">Total {formatBillCurrency(cancellingInvoice.grandTotal)}. The items go back into stock. This cannot be undone.</p>
+              {getInvoicePaid(cancellingInvoice) > 0 && <p className="form-error">{formatBillCurrency(getInvoicePaid(cancellingInvoice))} was already received for this bill. Refund it to the customer or settle it separately.</p>}
+              <p className="bill-cancel-warning">If this bill is already in a GST return you have filed, do not cancel it. Ask your accountant about a credit note.</p>
+              <div className="form-grid">
+                <label>Reason *<input value={cancelReason} onChange={(event) => { setCancelReason(event.target.value); setCancelError('') }} placeholder="Wrong item, customer returned goods..." maxLength="120" autoFocus /></label>
+              </div>
+              {cancelError && <p className="form-error" role="alert">{cancelError}</p>}
+              <div className="modal-actions">
+                <button type="button" onClick={() => setCancellingInvoice(null)}>Keep Bill</button>
+                <button type="submit" className="primary-button">Cancel Bill</button>
+              </div>
+            </form>
           </section>
         </div>
       )}
@@ -3982,7 +4192,7 @@ function DashboardOverview({ onNavigate }) {
     return total + Number(supplier.openingBalance || 0) + purchaseBalances - generalPayments
   }, 0)
   const monthInvoices = invoices.filter((invoice) => getInvoiceDateInputValue(invoice).slice(0, 7) === month)
-  const monthSales = monthInvoices.reduce((sum, invoice) => sum + Number(invoice.grandTotal || 0), 0)
+  const monthSales = monthInvoices.reduce((sum, invoice) => sum + (invoice.cancelled ? 0 : Number(invoice.grandTotal || 0)), 0)
   const monthPurchaseRecords = purchases.filter((purchase) => getInvoiceDateInputValue(purchase).slice(0, 7) === month)
   const purchaseTotal = (purchase) => purchase.total !== undefined
     ? Number(purchase.total || 0)
@@ -4143,7 +4353,7 @@ function DashboardOverview({ onNavigate }) {
     ['Suppliers', suppliers.length, 'Suppliers'],
     ['Total purchases', formatCurrency(monthPurchases), 'Purchases'],
     ['Payable to suppliers', formatCurrency(payable), 'Supplier Payment'],
-    ['Bills', invoices.length, 'Bill History'],
+    ['Bills', invoices.filter((invoice) => !invoice.cancelled).length, 'Bill History'],
   ]
 
   return (
@@ -4231,7 +4441,7 @@ function DashboardOverview({ onNavigate }) {
             <thead><tr><th>Date</th><th>Invoice</th><th>Customer</th><th>Customer GSTIN</th><th>Taxable</th><th>GST</th><th>Total</th><th>Payment</th></tr></thead>
             <tbody>
               {monthInvoices.length ? monthInvoices.map((invoice) => (
-                <tr key={invoice.id || invoice.number}><td>{invoice.date}</td><td>{invoice.number}</td><td>{invoice.customer?.name || '-'}</td><td>{invoice.customer?.gst || '-'}</td><td>{formatCurrency(invoice.subtotal)}</td><td>{formatCurrency(invoice.totalTax)}</td><td>{formatCurrency(invoice.grandTotal)}</td><td>{invoice.status || 'Pending'}</td></tr>
+                <tr key={invoice.id || invoice.number} className={invoice.cancelled ? 'cancelled-bill' : undefined}><td>{invoice.date}</td><td>{invoice.number}</td><td>{invoice.customer?.name || '-'}</td><td>{invoice.customer?.gst || '-'}</td><td>{formatCurrency(invoice.subtotal)}</td><td>{formatCurrency(invoice.totalTax)}</td><td>{formatCurrency(invoice.grandTotal)}</td><td>{invoice.status || 'Pending'}</td></tr>
               )) : <tr><td colSpan="8" className="empty-state">No sales records for this month</td></tr>}
             </tbody>
           </table>
@@ -4377,7 +4587,7 @@ function Dashboard({ onLogout, user, moduleSyncError, onDismissModuleSyncError }
            active === 'Suppliers' ? <SupplierManagement /> :
            active === 'Purchases' ? <PurchaseManagement /> :
            active === 'New Bill' ? <BillPreparation /> :
-           active === 'Bill History' || active === 'Invoices' ? <BillHistory /> :
+           active === 'Bill History' || active === 'Invoices' ? <BillHistory user={user} /> :
            active === 'Supplier Payment' ? <SupplierPaymentManagement /> :
            active === 'GST & Stock Reports' ? <GSTStockReports /> :
            active === 'Users & Roles' ? window.offlineAuth ? <OfflineUserManagement session={user} /> : <EnterpriseFeature feature={active} /> :
