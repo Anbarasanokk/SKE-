@@ -2766,6 +2766,26 @@ function SupplierPaymentManagement() {
   )
 }
 
+function calculateBillTotals(items, supplyType) {
+  const totals = items.reduce((result, item) => {
+    const gross = Number(item.quantity || 0) * Number(item.rate || 0)
+    const taxable = Math.max(0, gross - Number(item.discount || 0))
+    const gst = Number(item.gst || 0)
+    result.subtotal += gross
+    result.discount += Number(item.discount || 0)
+    result.taxable += taxable
+    if (supplyType === 'inter') result.igst += taxable * gst / 100
+    else {
+      result.cgst += taxable * (gst / 2) / 100
+      result.sgst += taxable * (gst / 2) / 100
+    }
+    return result
+  }, { subtotal: 0, discount: 0, taxable: 0, cgst: 0, sgst: 0, igst: 0 })
+  Object.keys(totals).forEach((key) => { totals[key] = roundMoney(totals[key]) })
+  totals.total = roundMoney(totals.taxable + totals.cgst + totals.sgst + totals.igst)
+  return totals
+}
+
 function BillPreparation() {
   const [products, setProducts] = useState(() => {
     try { return JSON.parse(localStorage.getItem('ske-products') || '[]') } catch { return initialProducts }
@@ -2921,24 +2941,10 @@ function BillPreparation() {
     setDraftLine({ productId: '', quantity: 1, discount: 0 })
   }
 
-  const totals = lines.reduce((result, line) => {
+  const totals = calculateBillTotals(lines.flatMap((line) => {
     const product = products.find((entry) => entry.id === line.productId)
-    if (!product) return result
-    const gross = Number(line.quantity || 0) * Number(product.salePrice || 0)
-    const taxable = Math.max(0, gross - Number(line.discount || 0))
-    const gst = gstEnabled ? Number(product.gst || 0) : 0
-    result.subtotal += gross
-    result.discount += Number(line.discount || 0)
-    result.taxable += taxable
-    if (supplyType === 'inter') result.igst += taxable * gst / 100
-    else {
-      result.cgst += taxable * (gst / 2) / 100
-      result.sgst += taxable * (gst / 2) / 100
-    }
-    return result
-  }, { subtotal: 0, discount: 0, taxable: 0, cgst: 0, sgst: 0, igst: 0 })
-  Object.keys(totals).forEach((key) => { totals[key] = roundMoney(totals[key]) })
-  totals.total = roundMoney(totals.taxable + totals.cgst + totals.sgst + totals.igst)
+    return product ? [{ ...line, rate: product.salePrice, gst: gstEnabled ? product.gst : 0 }] : []
+  }), supplyType)
 
   useEffect(() => {
     const upiId = import.meta.env.VITE_UPI_ID || companyDetails.upiId
@@ -3485,20 +3491,25 @@ function BillHistory({ user }) {
     if (syncErrors.length) setHistoryError(`Bill and inventory were updated locally, but ${syncErrors.join(' ')}`)
   }
 
-  // Undoes a cancellation: the bill counts again and its items leave stock again.
-  async function restoreBill(invoice) {
-    setHistoryError('')
-    // Bills cancelled before stockReturned was recorded fall back to the usual stock rule.
-    const quantities = getBillStockRestoration([{ ...invoice, stockDeducted: invoice.stockReturned }])
+  // Stock a cancelled bill takes out again when it is restored. Bills cancelled
+  // before stockReturned was recorded fall back to the usual stock rule.
+  function getRestoreQuantities(invoice) {
+    return getBillStockRestoration([{ ...invoice, stockDeducted: invoice.stockReturned }])
+  }
+
+  function getRestoreError(invoice) {
+    const quantities = getRestoreQuantities(invoice)
     const shortages = products
       .filter((product) => (quantities.get(product.id) || 0) > Number(product.stock || 0))
       .map((product) => `${product.name} (needs ${quantities.get(product.id)}, only ${Number(product.stock || 0)} in stock)`)
-    if (shortages.length) {
-      setHistoryError(`Bill ${invoice.number} cannot be restored: ${shortages.join(', ')}.`)
-      return
-    }
-    if (!window.confirm(`Restore bill ${invoice.number}? It will count in sales and GST again, and its items will be taken out of stock again.`)) return
-    const restoration = {
+    return shortages.length ? `Bill ${invoice.number} cannot be restored: ${shortages.join(', ')}.` : ''
+  }
+
+  // Undoes a cancellation: the bill counts again and its items leave stock again.
+  async function applyRestore(invoice) {
+    const quantities = getRestoreQuantities(invoice)
+    const restored = {
+      ...invoice,
       cancelled: false,
       restoredAt: new Date().toISOString(),
       restoredBy: user?.username || '',
@@ -3510,11 +3521,23 @@ function BillHistory({ user }) {
     const nextProducts = products.map((product) => quantities.has(product.id)
       ? { ...product, stock: Number(product.stock || 0) - quantities.get(product.id) }
       : product)
-    setInvoices((current) => current.map((entry) =>
-      (entry.id || entry.number) === (invoice.id || invoice.number) ? { ...entry, ...restoration } : entry,
-    ))
+    replaceInvoice(restored)
     setProducts(nextProducts)
-    await syncBillChange(invoice, nextProducts, quantities, (reference) => updateDoc(reference, restoration))
+    await syncBillChange(restored, nextProducts, quantities, (reference) => updateDoc(reference, JSON.parse(JSON.stringify(restored))))
+  }
+
+  function replaceInvoice(updated) {
+    setInvoices((current) => current.map((entry) =>
+      (entry.id || entry.number) === (updated.id || updated.number) ? updated : entry,
+    ))
+  }
+
+  function restoreBill(invoice) {
+    const restoreError = getRestoreError(invoice)
+    setHistoryError(restoreError)
+    if (restoreError) return
+    if (!window.confirm(`Restore bill ${invoice.number}? It will count in sales and GST again, and its items will be taken out of stock again.`)) return
+    applyRestore(invoice)
   }
 
   // Only cancelled bills can be removed; their stock was already returned on cancellation.
@@ -3535,8 +3558,40 @@ function BillHistory({ user }) {
       gst: invoice.customer?.gst || invoice.customer?.gstin || '',
       address: invoice.customer?.address || '',
       date: getInvoiceDateInputValue(invoice),
+      placeOfSupply: findStateCode(invoice.placeOfSupply) || (invoice.supplyType === 'inter' ? '' : sellerStateCode),
+      items: (invoice.items || []).map((item, index) => ({ ...item, key: `item-${index}` })),
+      itemsChanged: false,
     })
     setEditError('')
+  }
+
+  function updateEditItems(change) {
+    setEditForm((current) => ({ ...current, items: change(current.items), itemsChanged: true }))
+  }
+
+  function updateEditItem(key, changes) {
+    updateEditItems((items) => items.map((item) => item.key === key ? { ...item, ...changes } : item))
+  }
+
+  function selectEditProduct(key, productId) {
+    const product = products.find((entry) => entry.id === productId)
+    if (!product) return
+    updateEditItem(key, {
+      productId,
+      name: product.name,
+      hsn: product.hsn || '',
+      rate: Number(product.salePrice || 0),
+      gst: isNonGstRecord(editingInvoice) ? 0 : Number(product.gst || 0),
+    })
+  }
+
+  function updateEditGstin(value) {
+    const code = value.trim().slice(0, 2)
+    setEditForm((current) => ({
+      ...current,
+      gst: value,
+      ...(editingInvoice.cancelled && stateByCode[code] && code !== current.placeOfSupply ? { placeOfSupply: code, itemsChanged: true } : {}),
+    }))
   }
 
   function openPayments(invoice) {
@@ -3593,6 +3648,7 @@ function BillHistory({ user }) {
 
   function saveEdit(event) {
     event.preventDefault()
+    const restoreAfterSaving = event.nativeEvent.submitter?.value === 'restore'
     if (!editForm.name.trim() || !editForm.date) {
       setEditError('Customer name and bill date are required.')
       return
@@ -3612,14 +3668,73 @@ function BillHistory({ user }) {
       gst: editForm.gst.trim().toUpperCase(),
       address: editForm.address.trim(),
     }
-    setInvoices((current) => current.map((invoice) =>
-      (invoice.id || invoice.number) === (editingInvoice.id || editingInvoice.number)
-        ? { ...invoice, date: formatInvoiceDate(editForm.date), customer: editedCustomer }
-        : invoice,
-    ))
+    let updated = { ...editingInvoice, date: formatInvoiceDate(editForm.date), customer: editedCustomer }
+
+    // Items can only change while a bill is cancelled, when it holds no stock.
+    if (editingInvoice.cancelled && editForm.itemsChanged) {
+      if (!editForm.placeOfSupply) {
+        setEditError('Select the Place of Supply.')
+        return
+      }
+      if (editForm.items.length === 0) {
+        setEditError('Add at least one item.')
+        return
+      }
+      const items = editForm.items.map(({ key: _key, ...item }) => ({
+        ...item,
+        quantity: Number(item.quantity),
+        rate: Number(item.rate),
+        discount: Number(item.discount || 0),
+      }))
+      const invalid = items.findIndex((item) => !item.name || !(item.quantity > 0) || !(item.rate >= 0) ||
+        !(item.discount >= 0) || item.discount > item.quantity * item.rate)
+      if (invalid !== -1) {
+        setEditError(`Item ${invalid + 1}: choose a product and enter a valid quantity, rate and discount.`)
+        return
+      }
+      const supplyType = editForm.placeOfSupply === sellerStateCode ? 'intra' : 'inter'
+      const totals = calculateBillTotals(items, supplyType)
+      updated = {
+        ...updated,
+        items,
+        placeOfSupply: stateByCode[editForm.placeOfSupply],
+        supplyType,
+        grossSubtotal: totals.subtotal,
+        subtotal: totals.taxable,
+        discount: totals.discount,
+        cgst: totals.cgst,
+        sgst: totals.sgst,
+        igst: totals.igst,
+        totalTax: roundMoney(totals.cgst + totals.sgst + totals.igst),
+        grandTotal: totals.total,
+        editedAt: new Date().toISOString(),
+        editedBy: user?.username || '',
+        // Bills cancelled in 1.0.0 did not record this; settle it before supplyType changes.
+        stockReturned: getRestoreQuantities(editingInvoice).size > 0,
+      }
+    }
+
+    setHistoryError('')
+    if (restoreAfterSaving) {
+      const restoreError = getRestoreError(updated)
+      if (restoreError) {
+        setEditError(restoreError)
+        return
+      }
+      applyRestore(updated)
+    } else {
+      replaceInvoice(updated)
+      syncBillChange(updated, products, new Map(), (reference) => updateDoc(reference, JSON.parse(JSON.stringify(updated))))
+    }
     setEditingInvoice(null)
     setEditForm(null)
   }
+
+  const editTotals = editingInvoice?.cancelled && editForm
+    ? editForm.itemsChanged
+      ? calculateBillTotals(editForm.items, editForm.placeOfSupply === sellerStateCode ? 'intra' : 'inter').total
+      : roundMoney(editingInvoice.grandTotal)
+    : 0
 
   return (
     <div className="bill-history-module">
@@ -3786,15 +3901,41 @@ function BillHistory({ user }) {
                 <label>Customer Name<input value={editForm.name} onChange={(event) => setEditForm((current) => ({ ...current, name: event.target.value }))} required /></label>
                 <label>Mobile<input value={editForm.mobile} onChange={(event) => setEditForm((current) => ({ ...current, mobile: event.target.value }))} /></label>
                 <label>Email<input type="email" value={editForm.email} onChange={(event) => setEditForm((current) => ({ ...current, email: event.target.value }))} /></label>
-                <label>Buyer GSTIN<input value={editForm.gst} onChange={(event) => setEditForm((current) => ({ ...current, gst: event.target.value }))} /></label>
+                <label>Buyer GSTIN<input value={editForm.gst} onChange={(event) => updateEditGstin(event.target.value)} /></label>
                 <label>Bill Date<input type="date" value={editForm.date} onChange={(event) => setEditForm((current) => ({ ...current, date: event.target.value }))} required /></label>
                 <label>Address<input value={editForm.address} onChange={(event) => setEditForm((current) => ({ ...current, address: event.target.value }))} /></label>
               </div>
+              {editingInvoice.cancelled && <div className="bill-edit-items">
+                <label className="bill-edit-place">Place of Supply<select value={editForm.placeOfSupply} onChange={(event) => { const code = event.target.value; setEditForm((current) => ({ ...current, placeOfSupply: code, itemsChanged: true })) }}>
+                  <option value="">Select state</option>
+                  {stateOptions.map(([code, name]) => <option key={code} value={code}>{code} - {name}</option>)}
+                </select></label>
+                {editForm.items.map((item, index) => (
+                  <div className="bill-edit-item" key={item.key}>
+                    <label>Product<select value={item.productId || ''} onChange={(event) => selectEditProduct(item.key, event.target.value)}>
+                      {!products.some((product) => product.id === item.productId) && <option value={item.productId || ''}>{item.name || 'Select product'}</option>}
+                      {products.map((product) => <option key={product.id} value={product.id}>{product.name} (Stock {product.stock || 0})</option>)}
+                    </select></label>
+                    <label>Qty<input type="number" min="0" step="any" value={item.quantity} onChange={(event) => updateEditItem(item.key, { quantity: event.target.value })} /></label>
+                    <label>Rate ₹<input type="number" min="0" step="0.01" value={item.rate} onChange={(event) => updateEditItem(item.key, { rate: event.target.value })} /></label>
+                    <label>Discount ₹<input type="number" min="0" step="0.01" value={item.discount || 0} onChange={(event) => updateEditItem(item.key, { discount: event.target.value })} /></label>
+                    <button type="button" onClick={() => updateEditItems((items) => items.filter((entry) => entry.key !== item.key))} aria-label={`Remove item ${index + 1}`}>×</button>
+                  </div>
+                ))}
+                <div className="bill-edit-items-footer">
+                  <button type="button" onClick={() => updateEditItems((items) => [...items, { key: `new-${Date.now()}`, productId: '', name: '', hsn: '', quantity: 1, rate: 0, discount: 0, gst: 0 }])}>+ Add item</button>
+                  <strong>{isNonGstRecord(editingInvoice) ? 'Total' : 'Total with GST'}: {formatBillCurrency(editTotals)}</strong>
+                </div>
+                {getInvoicePaid(editingInvoice) > editTotals && <p className="form-error">{formatBillCurrency(getInvoicePaid(editingInvoice))} was already received, which is more than this total. Refund the difference to the customer.</p>}
+              </div>}
               {editError && <p className="form-error" role="alert">{editError}</p>}
-              <p className="bill-edit-note">Item quantities and invoice totals are unchanged.</p>
+              <p className="bill-edit-note">{editingInvoice.cancelled
+                ? 'Save & Restore puts the corrected bill back into sales and GST and takes its items out of stock. If the customer has a printed copy, replace it.'
+                : 'Item quantities and invoice totals are unchanged. To change items, cancel the bill first.'}</p>
               <div className="modal-actions">
                 <button type="button" onClick={() => { setEditingInvoice(null); setEditForm(null) }}>Cancel</button>
-                <button type="submit" className="primary-button">Save Changes</button>
+                {editingInvoice.cancelled && <button type="submit" value="save">Save, Keep Cancelled</button>}
+                <button type="submit" value={editingInvoice.cancelled ? 'restore' : 'save'} className="primary-button">{editingInvoice.cancelled ? 'Save & Restore' : 'Save Changes'}</button>
               </div>
             </form>
           </section>
