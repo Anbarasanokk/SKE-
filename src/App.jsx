@@ -3451,10 +3451,12 @@ function BillHistory({ user }) {
       cancelledBy: user?.username || '',
       cancelReason: cancelReason.trim(),
       status: 'Cancelled',
+      statusBeforeCancel: cancellingInvoice.status || 'Pending',
       stockDeducted: false,
     }
     const invoice = cancellingInvoice
     const restoredQuantities = getBillStockRestoration([invoice])
+    cancellation.stockReturned = restoredQuantities.size > 0
     const restoredProducts = addRestoredStock(products, restoredQuantities)
     setHistoryError('')
     setInvoices((current) => current.map((entry) =>
@@ -3463,20 +3465,65 @@ function BillHistory({ user }) {
     setProducts(restoredProducts)
     setCancellingInvoice(null)
 
+    await syncBillChange(invoice, restoredProducts, restoredQuantities, (reference) => updateDoc(reference, cancellation))
+  }
+
+  async function syncBillChange(invoice, nextProducts, quantities, writeInvoice) {
     const syncErrors = []
     try {
-      await syncProductStockToFirestore(restoredProducts, restoredQuantities)
+      await syncProductStockToFirestore(nextProducts, quantities)
     } catch {
       syncErrors.push('Firestore inventory could not be synchronized.')
     }
     if (isFirebaseConfigured && db && invoice.id && !invoice.id.startsWith('invoice-') && !invoice.id.startsWith('local-')) {
       try {
-        await updateDoc(doc(db, 'invoices', invoice.id), cancellation)
+        await writeInvoice(doc(db, 'invoices', invoice.id))
       } catch {
-        syncErrors.push('The cancellation could not be saved to Firestore.')
+        syncErrors.push('The bill could not be updated in Firestore.')
       }
     }
     if (syncErrors.length) setHistoryError(`Bill and inventory were updated locally, but ${syncErrors.join(' ')}`)
+  }
+
+  // Undoes a cancellation: the bill counts again and its items leave stock again.
+  async function restoreBill(invoice) {
+    setHistoryError('')
+    // Bills cancelled before stockReturned was recorded fall back to the usual stock rule.
+    const quantities = getBillStockRestoration([{ ...invoice, stockDeducted: invoice.stockReturned }])
+    const shortages = products
+      .filter((product) => (quantities.get(product.id) || 0) > Number(product.stock || 0))
+      .map((product) => `${product.name} (needs ${quantities.get(product.id)}, only ${Number(product.stock || 0)} in stock)`)
+    if (shortages.length) {
+      setHistoryError(`Bill ${invoice.number} cannot be restored: ${shortages.join(', ')}.`)
+      return
+    }
+    if (!window.confirm(`Restore bill ${invoice.number}? It will count in sales and GST again, and its items will be taken out of stock again.`)) return
+    const restoration = {
+      cancelled: false,
+      restoredAt: new Date().toISOString(),
+      restoredBy: user?.username || '',
+      stockDeducted: quantities.size > 0,
+      status: Array.isArray(invoice.payments)
+        ? withInvoicePayments({ ...invoice, cancelled: false }, invoice.payments).status
+        : invoice.statusBeforeCancel || 'Pending',
+    }
+    const nextProducts = products.map((product) => quantities.has(product.id)
+      ? { ...product, stock: Number(product.stock || 0) - quantities.get(product.id) }
+      : product)
+    setInvoices((current) => current.map((entry) =>
+      (entry.id || entry.number) === (invoice.id || invoice.number) ? { ...entry, ...restoration } : entry,
+    ))
+    setProducts(nextProducts)
+    await syncBillChange(invoice, nextProducts, quantities, (reference) => updateDoc(reference, restoration))
+  }
+
+  // Only cancelled bills can be removed; their stock was already returned on cancellation.
+  async function removeCancelledBill(invoice) {
+    const received = getInvoicePaid(invoice)
+    if (!window.confirm(`Permanently remove cancelled bill ${invoice.number}? This cannot be undone.${received > 0 ? ` Its payment record of ${formatBillCurrency(received)} will also be deleted.` : ''} The number will not be used again, so it will be a gap in your bill numbers. Do not remove it if the customer has a copy.`)) return
+    setHistoryError('')
+    setInvoices((current) => current.filter((entry) => (entry.id || entry.number) !== (invoice.id || invoice.number)))
+    await syncBillChange(invoice, products, new Map(), (reference) => deleteDoc(reference))
   }
 
   function openEdit(invoice) {
@@ -3617,11 +3664,15 @@ function BillHistory({ user }) {
                   <td>{invoice.customer?.mobile || invoice.customer?.phone || '-'}</td>
                   <td>{formatBillCurrency(invoice.grandTotal)}</td>
                   <td>{formatBillCurrency(getInvoiceBalance(invoice))}</td>
-                  <td><span className={`status ${invoice.cancelled ? 'cancelled' : invoice.status === 'Paid' ? 'paid' : 'pending'}`} title={invoice.cancelReason || undefined}>{invoice.status || 'Pending'}</span></td>
+                  <td><span className={`status ${invoice.cancelled ? 'cancelled' : invoice.status === 'Paid' ? 'paid' : 'pending'}`} title={invoice.cancelled ? invoice.cancelReason : undefined}>{invoice.status || 'Pending'}</span></td>
                   <td>
                     <div className="bill-history-actions">
                       <button type="button" onClick={() => printBill(invoice)}>Print</button>
-                      {!invoice.cancelled && <>
+                      {invoice.cancelled ? <>
+                        <button type="button" onClick={() => openEdit(invoice)}>Edit</button>
+                        <button type="button" onClick={() => restoreBill(invoice)}>Restore</button>
+                        <button type="button" className="remove" onClick={() => removeCancelledBill(invoice)}>Remove</button>
+                      </> : <>
                         <button type="button" onClick={() => openEdit(invoice)}>Edit</button>
                         <button type="button" onClick={() => openPayments(invoice)}>Payments</button>
                         <button type="button" disabled={getInvoiceBalance(invoice) === 0} onClick={() => openPaymentQr(invoice)}>Payment QR</button>
@@ -3635,7 +3686,7 @@ function BillHistory({ user }) {
             </tbody>
           </table>
         </div>
-        <p className="bill-history-note">Edit and Cancel Bill are available to the administrator. A cancelled bill stays on record with its number, its stock is returned, and it is left out of sales and GST totals.</p>
+        <p className="bill-history-note">Edit and Cancel Bill are available to the administrator. A cancelled bill stays on record, its stock is returned, and it is left out of sales and GST totals. If it was a mistake, you can edit, restore or remove it.</p>
       </article>
 
       {previewInvoice && (
@@ -3674,7 +3725,7 @@ function BillHistory({ user }) {
               <button type="button" onClick={() => setCancellingInvoice(null)} aria-label="Close">×</button>
             </div>
             <form onSubmit={cancelBill}>
-              <p className="bill-payment-summary">Total {formatBillCurrency(cancellingInvoice.grandTotal)}. The items go back into stock. This cannot be undone.</p>
+              <p className="bill-payment-summary">Total {formatBillCurrency(cancellingInvoice.grandTotal)}. The items go back into stock. You can restore the bill later if this was a mistake.</p>
               {getInvoicePaid(cancellingInvoice) > 0 && <p className="form-error">{formatBillCurrency(getInvoicePaid(cancellingInvoice))} was already received for this bill. Refund it to the customer or settle it separately.</p>}
               <p className="bill-cancel-warning">If this bill is already in a GST return you have filed, do not cancel it. Ask your accountant about a credit note.</p>
               <div className="form-grid">
