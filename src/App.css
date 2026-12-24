@@ -312,7 +312,7 @@ body.report-pdf-export .report-save-error { display: none !important; }
 .bill-edit-items { margin-top: 16px; padding-top: 14px; border-top: 1px solid #edf0f4; }
 .bill-edit-items label { display: grid; gap: 5px; color: #5d6676; font-size: 13px; font-weight: 700; }
 .bill-edit-items input, .bill-edit-items select { height: 38px; width: 100%; min-width: 0; border: 1px solid #cfd7e3; border-radius: 7px; background: #fff; color: #263149; padding: 0 8px; font-size: 14px; }
-.bill-edit-place { max-width: 300px; margin-bottom: 12px; }
+.bill-edit-items .supply-selector { margin-bottom: 14px; }
 .bill-edit-item { display: grid; grid-template-columns: minmax(0, 2.4fr) 80px 110px 100px 38px; gap: 8px; align-items: end; margin-bottom: 8px; }
 .bill-edit-item > button { height: 38px; border: 1px solid #f0d9dc; border-radius: 7px; background: #fff; color: #b42318; font-size: 16px; }
 .bill-edit-items-footer { display: flex; justify-content: space-between; align-items: center; margin-top: 10px; font-size: 15px; }
@@ -375,11 +375,19 @@ body.report-pdf-export .report-save-error { display: none !important; }
 .bill-buyer-grid input:read-only, .bill-buyer-grid textarea:read-only { background: #f7f9fc; color: #64748b; }
 .bill-address { grid-column: 1 / 2; }
 .bill-items-panel { padding: 14px 16px 16px; }
-.bill-items-options { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; align-items: end; margin-bottom: 12px; }
+.bill-items-options { display: grid; grid-template-columns: 1fr 1.8fr; gap: 12px; align-items: end; margin-bottom: 12px; }
 .bill-gst-check { display: flex; align-items: center; gap: 6px; color: #64748b; font-size: 13px; }
 .bill-gst-check input { width: 13px; height: 13px; }
-.bill-items-options label:last-child { display: grid; gap: 5px; color: #64748b; font-size: 13px; }
-.bill-items-options select { height: 36px; border: 1px solid #cfd7e3; border-radius: 7px; background: #fff; padding: 0 9px; font-size: 13px; }
+.supply-selector { min-width: 0; margin: 0; border: 0; padding: 0; }
+.supply-selector legend { margin-bottom: 6px; padding: 0; color: #64748b; font-size: 13px; font-weight: 700; }
+.supply-choices { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; }
+.supply-selector .supply-choices label { display: flex; align-items: center; gap: 8px; border: 1px solid #cfd7e3; border-radius: 7px; background: #fff; padding: 7px 10px; color: #263149; font-size: 14px; font-weight: 700; cursor: pointer; }
+.supply-selector .supply-choices label.selected { border-color: #315bd6; background: #eef3ff; }
+.supply-selector .supply-choices input { width: 16px; height: 16px; flex: none; margin: 0; }
+.supply-choices small { display: block; color: #64748b; font-size: 12px; font-weight: 500; }
+.supply-selector > select, .supply-selector > input { height: 38px; width: 100%; margin-top: 8px; border: 1px solid #cfd7e3; border-radius: 7px; background: #fff; color: #263149; padding: 0 9px; font-size: 14px; }
+.supply-hint { margin: 8px 0 0; border-radius: 7px; background: #fff4e0; color: #7a4a08; padding: 8px 10px; font-size: 13px; line-height: 1.5; }
+.supply-hint button { margin-left: 6px; border: 0; background: none; color: #315bd6; padding: 0; font-size: 13px; font-weight: 700; text-decoration: underline; }
 .bill-line-grid { margin-bottom: 10px; }
 .bill-line-row { display: grid; grid-template-columns: 2.2fr .7fr .9fr auto; gap: 8px; align-items: end; margin-bottom: 8px; }
 .bill-line-row label { display: grid; gap: 5px; color: #64748b; font-size: 13px; }

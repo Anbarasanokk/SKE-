@@ -354,10 +354,10 @@ function findStateCode(stateName) {
   return stateOptions.find(([, name]) => normalize(name) === normalize(stateName))?.[0] || ''
 }
 
-// Empty when the state is not known, so the bill asks for it instead of guessing.
+// The GSTIN decides when there is one. Empty when the state is not known.
 function getCustomerStateCode(customer) {
   const gstinCode = String(customer.gst || customer.gstin || '').trim().slice(0, 2)
-  return findStateCode(customer.state) || (stateByCode[gstinCode] ? gstinCode : '')
+  return stateByCode[gstinCode] ? gstinCode : findStateCode(customer.state)
 }
 
 function createNextCustomerCode(customers) {
@@ -1189,6 +1189,7 @@ function withInvoicePayments(invoice, payments) {
 function BillDocument({ invoice, companyDetails, qrDataUrl }) {
   const isGstBill = invoice.taxType === 'GST'
   const placeCode = findStateCode(invoice.placeOfSupply)
+  const isExport = invoice.placeOfSupply === otherCountryPlace
   return (
     <div className="simple-bill-preview">
       <div className="simple-bill-topline">
@@ -1213,7 +1214,9 @@ function BillDocument({ invoice, companyDetails, qrDataUrl }) {
           <p>Email: {invoice.customer?.email || '-'}</p>
           <p>Buyer GSTIN: {invoice.customer?.gst || invoice.customer?.gstin || '-'}</p>
           {placeCode && <p>Place of Supply: {stateByCode[placeCode]} ({placeCode})</p>}
-          {isGstBill && <p>Supply Type: {invoice.supplyType === 'inter' || invoice.igst ? 'Inter State - IGST' : 'Within State - CGST + SGST'}</p>}
+          {isExport && <p>Place of Supply: {otherCountryPlace} (96) - {invoice.exportCountry}</p>}
+          {isGstBill && <p>Supply Type: {invoice.supplyType === 'inter' || invoice.igst ? isExport ? 'Other Country - IGST' : 'Other State - IGST' : 'Within State - CGST + SGST'}</p>}
+          {isGstBill && isExport && <p>Supply meant for export on payment of integrated tax</p>}
         </div>
         <div className="simple-bill-reference">
           <p><strong>Invoice No:</strong> {invoice.number}</p>
@@ -2120,7 +2123,7 @@ function getBuyerGstin(invoice) {
 function buildHsnRows(gstInvoices) {
   const rows = new Map()
   gstInvoices.forEach((invoice) => {
-    const type = getBuyerGstin(invoice) ? 'B2B' : 'B2C'
+    const type = invoice.placeOfSupply === otherCountryPlace ? 'Export' : getBuyerGstin(invoice) ? 'B2B' : 'B2C'
     const interState = invoice.supplyType === 'inter' || reportNumber(invoice.igst) > 0
     ;(invoice.items || []).forEach((item) => {
       const hsn = String(item.hsn || '').trim()
@@ -2349,7 +2352,7 @@ function GSTStockReports() {
       ['Date', 'Bill', 'Customer', 'GSTIN', 'Place of supply', 'Taxable', 'CGST', 'SGST', 'IGST', 'Total'],
       ...salesRegister.map((invoice) => {
         const tax = getReportTax(invoice)
-        return [getReportDate(invoice), invoice.number, invoice.customer?.name || '', getBuyerGstin(invoice), invoice.placeOfSupply || '', getReportTaxable(invoice), tax.cgst, tax.sgst, tax.igst, reportNumber(invoice.grandTotal)]
+        return [getReportDate(invoice), invoice.number, invoice.customer?.name || '', getBuyerGstin(invoice), [invoice.placeOfSupply, invoice.exportCountry].filter(Boolean).join(' - '), getReportTaxable(invoice), tax.cgst, tax.sgst, tax.igst, reportNumber(invoice.grandTotal)]
       }), [],
       [`HSN summary (sales) - ${period}`],
       ['Type', 'HSN', 'Description', 'GST %', 'Quantity', 'Taxable', 'CGST', 'SGST', 'IGST'],
@@ -2509,7 +2512,7 @@ function GSTStockReports() {
             </tbody>
           </table>
         </div>
-        <p className="report-note">B2B means the buyer has a GSTIN; B2C means no GSTIN. Tax is added up item by item, so it can differ from the bill totals by a few paise.</p>
+        <p className="report-note">B2B means the buyer has a GSTIN; B2C means no GSTIN; Export means another country. Tax is added up item by item, so it can differ from the bill totals by a few paise.</p>
       </article>
 
       <article className="panel report-card">
@@ -2766,6 +2769,68 @@ function SupplierPaymentManagement() {
   )
 }
 
+const otherCountryPlace = 'Other Country'
+const withinStateSupply = { type: 'within', state: '', country: '' }
+
+function getInvoiceSupply(invoice) {
+  if (invoice.placeOfSupply === otherCountryPlace) return { type: 'country', state: '', country: invoice.exportCountry || '' }
+  const state = findStateCode(invoice.placeOfSupply)
+  if (state ? state === sellerStateCode : invoice.supplyType !== 'inter') return withinStateSupply
+  return { type: 'state', state, country: '' }
+}
+
+function resolveSupply(supply) {
+  if (supply.type === 'country') {
+    const exportCountry = supply.country.trim()
+    return { supplyType: 'inter', placeOfSupply: otherCountryPlace, exportCountry, error: exportCountry ? '' : 'Enter the country for this bill.' }
+  }
+  if (supply.type === 'state') {
+    return { supplyType: 'inter', placeOfSupply: stateByCode[supply.state] || '', exportCountry: '', error: supply.state ? '' : 'Select the other state for this bill.' }
+  }
+  return { supplyType: 'intra', placeOfSupply: stateByCode[sellerStateCode], exportCountry: '', error: '' }
+}
+
+// The person billing always chooses the supply type. A buyer state that does
+// not match is only pointed out, never applied on its own.
+function SupplySelector({ value, onChange, buyerStateCode, buyerState, gstEnabled }) {
+  const buyerSupply = !buyerStateCode ? null
+    : buyerStateCode === sellerStateCode ? withinStateSupply
+      : { type: 'state', state: buyerStateCode, country: '' }
+  const matchesBuyer = !buyerSupply || (buyerSupply.type === value.type && (!value.state || buyerSupply.state === value.state))
+  const choices = [
+    ['within', 'Within State', 'CGST + SGST'],
+    ['state', 'Other State', 'IGST'],
+    ['country', 'Other Country', 'IGST'],
+  ]
+  return (
+    <fieldset className="supply-selector">
+      <legend>Place of Supply / விற்பனை இடம்</legend>
+      <div className="supply-choices">
+        {choices.map(([type, label, tax]) => (
+          <label key={type} className={value.type === type ? 'selected' : undefined}>
+            <input type="radio" name="supply-type" checked={value.type === type} onChange={() => onChange({
+              type,
+              state: type === 'state' && buyerSupply?.type === 'state' ? buyerSupply.state : '',
+              country: '',
+            })} />
+            <span>{label}{gstEnabled && <small>{tax}</small>}</span>
+          </label>
+        ))}
+      </div>
+      {value.type === 'state' && <select aria-label="Other state" value={value.state} onChange={(event) => onChange({ ...value, state: event.target.value })}>
+        <option value="">Select state</option>
+        {stateOptions.filter(([code]) => code !== sellerStateCode).map(([code, name]) => <option key={code} value={code}>{code} - {name}</option>)}
+      </select>}
+      {value.type === 'country' && <input aria-label="Country" value={value.country} onChange={(event) => onChange({ ...value, country: event.target.value })} placeholder="Country name" maxLength="60" />}
+      {!matchesBuyer && <p className="supply-hint" role="status">
+        This buyer&apos;s GSTIN or saved state is {stateByCode[buyerStateCode]}. Check the choice above.
+        <button type="button" onClick={() => onChange(buyerSupply)}>Use {buyerSupply.type === 'within' ? 'Within State' : `Other State - ${stateByCode[buyerStateCode]}`}</button>
+      </p>}
+      {!buyerStateCode && buyerState === 'Other State' && value.type === 'within' && <p className="supply-hint" role="status">This customer was saved earlier as Other State. Check the choice above.</p>}
+    </fieldset>
+  )
+}
+
 function calculateBillTotals(items, supplyType) {
   const totals = items.reduce((result, item) => {
     const gross = Number(item.quantity || 0) * Number(item.rate || 0)
@@ -2811,8 +2876,8 @@ function BillPreparation() {
   const [selectedCustomerId, setSelectedCustomerId] = useState('new')
   const [buyer, setBuyer] = useState({ name: '', mobile: '', email: '', gstin: '', address: '' })
   const [gstEnabled, setGstEnabled] = useState(true)
-  const [placeOfSupply, setPlaceOfSupply] = useState(sellerStateCode)
-  const supplyType = placeOfSupply && placeOfSupply !== sellerStateCode ? 'inter' : 'intra'
+  const [supply, setSupply] = useState(withinStateSupply)
+  const { supplyType, placeOfSupply, exportCountry, error: supplyError } = resolveSupply(supply)
   const [lines, setLines] = useState([])
   const [draftLine, setDraftLine] = useState({ productId: '', quantity: 1, discount: 0 })
   const [qrDataUrl, setQrDataUrl] = useState('')
@@ -2874,7 +2939,6 @@ function BillPreparation() {
     setSelectedCustomerId(id)
     if (id === 'new') {
       setBuyer({ name: '', mobile: '', email: '', gstin: '', address: '' })
-      setPlaceOfSupply(sellerStateCode)
       return
     }
 
@@ -2887,14 +2951,10 @@ function BillPreparation() {
       gstin: customer.gst || customer.gstin || '',
       address: customer.address || '',
     })
-    setPlaceOfSupply(getCustomerStateCode(customer))
   }
 
-  function updateBuyerGstin(value) {
-    setBuyer((current) => ({ ...current, gstin: value }))
-    const code = value.trim().slice(0, 2)
-    if (stateByCode[code]) setPlaceOfSupply(code)
-  }
+  const buyerState = customers.find((entry) => entry.id === selectedCustomerId)?.state
+  const buyerStateCode = getCustomerStateCode({ gst: buyer.gstin, state: buyerState })
 
   function startNewBill() {
     const hasDraft = buyer.name.trim() || lines.length > 0 || draftLine.productId
@@ -2905,7 +2965,7 @@ function BillPreparation() {
     setLines([])
     setDraftLine({ productId: '', quantity: 1, discount: 0 })
     setGstEnabled(true)
-    setPlaceOfSupply(sellerStateCode)
+    setSupply(withinStateSupply)
     setGeneratedBill(null)
     setPreview(null)
     setError('')
@@ -2965,8 +3025,8 @@ function BillPreparation() {
       setError('Add at least one product.')
       return
     }
-    if (!placeOfSupply) {
-      setError('Select the Place of Supply for this customer.')
+    if (supplyError) {
+      setError(supplyError)
       return
     }
     if (gstEnabled && (!companyDetails.gstin.trim() || !companyDetails.address.trim())) {
@@ -3009,7 +3069,8 @@ function BillPreparation() {
           mobile: buyer.mobile.trim(),
           gst: buyer.gstin.trim().toUpperCase(),
         },
-        placeOfSupply: stateByCode[placeOfSupply],
+        placeOfSupply,
+        exportCountry,
         taxType: gstEnabled ? 'GST' : 'Non-GST',
         supplyType,
         gstOn: gstEnabled,
@@ -3047,7 +3108,7 @@ function BillPreparation() {
         email: buyer.email.trim(),
         gst: buyer.gstin.trim().toUpperCase(),
         address: buyer.address.trim(),
-        state: stateByCode[getCustomerStateCode(existingCustomer || {})] || stateByCode[placeOfSupply],
+        state: stateByCode[getCustomerStateCode({ gst: buyer.gstin, state: existingCustomer?.state })] || (supply.type === 'country' ? '' : placeOfSupply),
       }
       const savedCustomer = existingCustomer
         ? { ...existingCustomer, ...customerData }
@@ -3089,7 +3150,7 @@ function BillPreparation() {
       setLines([])
       setDraftLine({ productId: '', quantity: 1, discount: 0 })
       setSelectedCustomerId('new')
-      setPlaceOfSupply(sellerStateCode)
+      setSupply(withinStateSupply)
       setBuyer({ name: '', mobile: '', email: '', gstin: '', address: '' })
     } catch (billError) {
       setError(billError.message)
@@ -3177,7 +3238,7 @@ function BillPreparation() {
             {selectedCustomerId === 'new' && <label>Customer name *<input value={buyer.name} onChange={(event) => setBuyer((current) => ({ ...current, name: event.target.value }))} /></label>}
             <label>Mobile / WhatsApp number (with country code)<input value={buyer.mobile} onChange={(event) => setBuyer((current) => ({ ...current, mobile: event.target.value }))} placeholder="91XXXXXXXXXX" readOnly={selectedCustomerId !== 'new'} /></label>
             <label>Email<input type="email" value={buyer.email} onChange={(event) => setBuyer((current) => ({ ...current, email: event.target.value }))} readOnly={selectedCustomerId !== 'new'} /></label>
-            <label>Buyer GSTIN (optional)<input value={buyer.gstin} onChange={(event) => updateBuyerGstin(event.target.value)} placeholder="Buyer GSTIN" readOnly={selectedCustomerId !== 'new'} /></label>
+            <label>Buyer GSTIN (optional)<input value={buyer.gstin} onChange={(event) => setBuyer((current) => ({ ...current, gstin: event.target.value }))} placeholder="Buyer GSTIN" readOnly={selectedCustomerId !== 'new'} /></label>
             <label className="bill-address">Address<textarea value={buyer.address} onChange={(event) => setBuyer((current) => ({ ...current, address: event.target.value }))} readOnly={selectedCustomerId !== 'new'} /></label>
           </>}
         </div>
@@ -3186,7 +3247,7 @@ function BillPreparation() {
       <article className="panel bill-items-panel">
         <div className="bill-items-options">
           <label className="bill-gst-check"><input type="checkbox" checked={gstEnabled} onChange={(event) => setGstEnabled(event.target.checked)} /> Apply GST for this invoice (uncheck for non-GST bill)</label>
-          <label>Place of Supply / விற்பனை இடம்{placeOfSupply && gstEnabled ? ` (${supplyType === 'inter' ? 'IGST' : 'CGST + SGST'})` : ''}<select value={placeOfSupply} onChange={(event) => setPlaceOfSupply(event.target.value)}><option value="">Select state</option>{stateOptions.map(([code, name]) => <option key={code} value={code}>{code} - {name}</option>)}</select></label>
+          <SupplySelector value={supply} onChange={setSupply} buyerStateCode={buyerStateCode} buyerState={buyerState} gstEnabled={gstEnabled} />
         </div>
 
         <div className="bill-line-grid">
@@ -3558,7 +3619,7 @@ function BillHistory({ user }) {
       gst: invoice.customer?.gst || invoice.customer?.gstin || '',
       address: invoice.customer?.address || '',
       date: getInvoiceDateInputValue(invoice),
-      placeOfSupply: findStateCode(invoice.placeOfSupply) || (invoice.supplyType === 'inter' ? '' : sellerStateCode),
+      supply: getInvoiceSupply(invoice),
       items: (invoice.items || []).map((item, index) => ({ ...item, key: `item-${index}` })),
       itemsChanged: false,
     })
@@ -3583,15 +3644,6 @@ function BillHistory({ user }) {
       rate: Number(product.salePrice || 0),
       gst: isNonGstRecord(editingInvoice) ? 0 : Number(product.gst || 0),
     })
-  }
-
-  function updateEditGstin(value) {
-    const code = value.trim().slice(0, 2)
-    setEditForm((current) => ({
-      ...current,
-      gst: value,
-      ...(editingInvoice.cancelled && stateByCode[code] && code !== current.placeOfSupply ? { placeOfSupply: code, itemsChanged: true } : {}),
-    }))
   }
 
   function openPayments(invoice) {
@@ -3672,8 +3724,9 @@ function BillHistory({ user }) {
 
     // Items can only change while a bill is cancelled, when it holds no stock.
     if (editingInvoice.cancelled && editForm.itemsChanged) {
-      if (!editForm.placeOfSupply) {
-        setEditError('Select the Place of Supply.')
+      const { supplyType, placeOfSupply, exportCountry, error: supplyError } = resolveSupply(editForm.supply)
+      if (supplyError) {
+        setEditError(supplyError)
         return
       }
       if (editForm.items.length === 0) {
@@ -3692,12 +3745,12 @@ function BillHistory({ user }) {
         setEditError(`Item ${invalid + 1}: choose a product and enter a valid quantity, rate and discount.`)
         return
       }
-      const supplyType = editForm.placeOfSupply === sellerStateCode ? 'intra' : 'inter'
       const totals = calculateBillTotals(items, supplyType)
       updated = {
         ...updated,
         items,
-        placeOfSupply: stateByCode[editForm.placeOfSupply],
+        placeOfSupply,
+        exportCountry,
         supplyType,
         grossSubtotal: totals.subtotal,
         subtotal: totals.taxable,
@@ -3732,7 +3785,7 @@ function BillHistory({ user }) {
 
   const editTotals = editingInvoice?.cancelled && editForm
     ? editForm.itemsChanged
-      ? calculateBillTotals(editForm.items, editForm.placeOfSupply === sellerStateCode ? 'intra' : 'inter').total
+      ? calculateBillTotals(editForm.items, resolveSupply(editForm.supply).supplyType).total
       : roundMoney(editingInvoice.grandTotal)
     : 0
 
@@ -3901,15 +3954,17 @@ function BillHistory({ user }) {
                 <label>Customer Name<input value={editForm.name} onChange={(event) => setEditForm((current) => ({ ...current, name: event.target.value }))} required /></label>
                 <label>Mobile<input value={editForm.mobile} onChange={(event) => setEditForm((current) => ({ ...current, mobile: event.target.value }))} /></label>
                 <label>Email<input type="email" value={editForm.email} onChange={(event) => setEditForm((current) => ({ ...current, email: event.target.value }))} /></label>
-                <label>Buyer GSTIN<input value={editForm.gst} onChange={(event) => updateEditGstin(event.target.value)} /></label>
+                <label>Buyer GSTIN<input value={editForm.gst} onChange={(event) => setEditForm((current) => ({ ...current, gst: event.target.value }))} /></label>
                 <label>Bill Date<input type="date" value={editForm.date} onChange={(event) => setEditForm((current) => ({ ...current, date: event.target.value }))} required /></label>
                 <label>Address<input value={editForm.address} onChange={(event) => setEditForm((current) => ({ ...current, address: event.target.value }))} /></label>
               </div>
               {editingInvoice.cancelled && <div className="bill-edit-items">
-                <label className="bill-edit-place">Place of Supply<select value={editForm.placeOfSupply} onChange={(event) => { const code = event.target.value; setEditForm((current) => ({ ...current, placeOfSupply: code, itemsChanged: true })) }}>
-                  <option value="">Select state</option>
-                  {stateOptions.map(([code, name]) => <option key={code} value={code}>{code} - {name}</option>)}
-                </select></label>
+                <SupplySelector
+                  value={editForm.supply}
+                  onChange={(supply) => setEditForm((current) => ({ ...current, supply, itemsChanged: true }))}
+                  buyerStateCode={getCustomerStateCode({ gst: editForm.gst, state: editingInvoice.customer?.state })}
+                  gstEnabled={!isNonGstRecord(editingInvoice)}
+                />
                 {editForm.items.map((item, index) => (
                   <div className="bill-edit-item" key={item.key}>
                     <label>Product<select value={item.productId || ''} onChange={(event) => selectEditProduct(item.key, event.target.value)}>
