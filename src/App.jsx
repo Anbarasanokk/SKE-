@@ -360,6 +360,13 @@ function getCustomerStateCode(customer) {
   return stateByCode[gstinCode] ? gstinCode : findStateCode(customer.state)
 }
 
+// Also reads suppliers saved with a damaged state code such as "3".
+function getSupplierStateCode(supplier) {
+  const gstinCode = String(supplier.gstin || '').trim().slice(0, 2)
+  if (stateByCode[gstinCode]) return gstinCode
+  return stateByCode[supplier.stateCode] ? supplier.stateCode : findStateCode(supplier.state)
+}
+
 function createNextCustomerCode(customers) {
   const highestId = customers.reduce((highest, customer) => {
     const match = String(customer.customerCode || '').match(/^CUS-(\d+)$/i)
@@ -1492,7 +1499,10 @@ function PurchaseManagement() {
   }, [products])
 
   const supplier = suppliers.find((entry) => entry.id === supplierId)
-  const interState = supplier?.stateCode && supplier.stateCode !== '33'
+  const [supply, setSupply] = useState(withinStateSupply)
+  const { supplyType, placeOfSupply, exportCountry, error: supplyError } = resolveSupply(supply)
+  const interState = supplyType === 'inter'
+  const isImport = supply.type === 'country'
   const subtotal = items.reduce((sum, item) => sum + Number(item.quantity || 0) * Number(item.rate || 0), 0)
   const totalWeight = items.reduce((sum, item) => {
     const multiplier = item.weightUnit === 'g' ? 0.001 : item.weightUnit === 'mg' ? 0.000001 : item.weightUnit === 'quintal' ? 100 : item.weightUnit === 'tonne' ? 1000 : item.weightUnit === 'kg' ? 1 : 0
@@ -1510,7 +1520,8 @@ function PurchaseManagement() {
     return totals
   }, { cgst: 0, sgst: 0, igst: 0 })
   const totalTax = taxDetails.cgst + taxDetails.sgst + taxDetails.igst
-  const grandTotal = taxable + totalTax
+  // IGST on imports is paid to customs, so it is not part of the supplier's bill.
+  const grandTotal = taxable + (isImport ? 0 : totalTax)
   const paid = Math.min(Number(paidAmount || 0), grandTotal)
   const balance = Math.max(0, grandTotal - paid)
 
@@ -1563,6 +1574,10 @@ function PurchaseManagement() {
       setError('Supplier invoice number is required.')
       return
     }
+    if (supplyError) {
+      setError(supplyError)
+      return
+    }
     const validItems = items.filter((item) => item.name.trim() && Number(item.quantity) > 0)
     if (!validItems.length) {
       setError('Add at least one purchase item.')
@@ -1573,9 +1588,11 @@ function PurchaseManagement() {
       id: `purchase-${Date.now()}`,
       number: invoiceNumber.trim(),
       date: purchaseDate,
-      supplier: { id: supplier.id, name: supplier.name, gstin: supplier.gstin || '', stateCode: supplier.stateCode || '33', state: supplier.state || '' },
+      supplier: { id: supplier.id, name: supplier.name, gstin: supplier.gstin || '', stateCode: getSupplierStateCode(supplier), state: stateByCode[getSupplierStateCode(supplier)] || supplier.state || '' },
       gstEnabled,
       interState,
+      placeOfSupply,
+      exportCountry,
       items: validItems.map((item) => ({
         name: item.name.trim(),
         hsn: item.hsn.trim(),
@@ -1632,6 +1649,7 @@ function PurchaseManagement() {
 
     setItems([{ id: 1, name: '', hsn: '', quantity: 1, packing: 'Bags', weight: '', weightUnit: 'kg', rate: 0, gst: 0, sku: '', sellingPrice: 0 }])
     setInvoiceNumber('')
+    setSupply(withinStateSupply)
     setPaidAmount(0)
     setBillFile('')
     setBillFileName('')
@@ -1694,11 +1712,12 @@ function PurchaseManagement() {
           <div className="purchase-section">
             <div className="purchase-grid purchase-head-grid">
               <label>Supplier *<select value={supplierId} onChange={(event) => setSupplierId(event.target.value)}><option value="">Select supplier</option>{suppliers.map((entry) => <option key={entry.id} value={entry.id}>{entry.name}</option>)}</select></label>
-              <label>Supplier GSTIN / State<div className="purchase-readonly">{supplier ? `${supplier.gstin || 'Unregistered'}${supplier.state ? ` / ${supplier.state}` : ''}` : '—'}</div></label>
+              <label>Supplier GSTIN / State<div className="purchase-readonly">{supplier ? [supplier.gstin || 'Unregistered', stateByCode[getSupplierStateCode(supplier)] || supplier.state].filter(Boolean).join(' / ') : '—'}</div></label>
               <label>Supplier invoice number *<input value={invoiceNumber} onChange={(event) => setInvoiceNumber(event.target.value)} placeholder="Supplier invoice number" /></label>
               <label>Purchase date<input type="date" value={purchaseDate} onChange={(event) => setPurchaseDate(event.target.value)} /></label>
             </div>
             <label className="purchase-check"><input type="checkbox" checked={gstEnabled} onChange={(event) => setGstEnabled(event.target.checked)} /> GST applicable/purchase tax</label>
+            <SupplySelector value={supply} onChange={setSupply} buyerStateCode={supplier ? getSupplierStateCode(supplier) : ''} gstEnabled={gstEnabled} legend="Purchased from / கொள்முதல் இடம்" party="supplier" />
           </div>
 
           <div className="purchase-section">
@@ -1734,10 +1753,10 @@ function PurchaseManagement() {
                 <div><span>Total weight</span><strong>{totalWeight.toFixed(3)} kg</strong></div>
                 <div><span>Taxable value</span><strong>{formatCurrency(taxable)}</strong></div>
                 {gstEnabled && (interState
-                  ? <div><span>IGST</span><strong>{formatCurrency(taxDetails.igst)}</strong></div>
+                  ? <div><span>{isImport ? 'IGST (paid to customs)' : 'IGST'}</span><strong>{formatCurrency(taxDetails.igst)}</strong></div>
                   : <><div><span>CGST</span><strong>{formatCurrency(taxDetails.cgst)}</strong></div><div><span>SGST</span><strong>{formatCurrency(taxDetails.sgst)}</strong></div></>)}
                 {!gstEnabled && <div><span>GST</span><strong>Not applicable</strong></div>}
-                <div className="purchase-grand"><span>Invoice Total</span><strong>{formatCurrency(grandTotal)}</strong></div>
+                <div className="purchase-grand"><span>{isImport ? 'Payable to supplier' : 'Invoice Total'}</span><strong>{formatCurrency(grandTotal)}</strong></div>
               </div>
             </div>
           </div>
@@ -1814,7 +1833,7 @@ function SupplierManagement() {
       if (field === 'gstin') {
         const gstin = value.trim().toUpperCase()
         const code = gstin.slice(0, 2)
-        return { ...current, gstin, stateCode: code || current.stateCode, state: code ? (stateByCode[code] || current.state) : current.state }
+        return stateByCode[code] ? { ...current, gstin, stateCode: code, state: stateByCode[code] } : { ...current, gstin }
       }
       return { ...current, [field]: value }
     })
@@ -1852,6 +1871,7 @@ function SupplierManagement() {
   }
 
   function editSupplier(supplier) {
+    const stateCode = getSupplierStateCode(supplier) || sellerStateCode
     setEditing(supplier)
     setError('')
     setForm({
@@ -1861,8 +1881,8 @@ function SupplierManagement() {
       whatsapp: supplier.whatsapp || '',
       email: supplier.email || '',
       gstin: supplier.gstin || '',
-      stateCode: supplier.stateCode || '33',
-      state: supplier.state || stateByCode[supplier.stateCode] || 'Tamil Nadu',
+      stateCode,
+      state: stateByCode[stateCode],
       pin: supplier.pin || '',
       openingBalance: supplier.openingBalance || 0,
       terms: supplier.terms || 'e.g. 30 days',
@@ -1924,7 +1944,7 @@ function SupplierManagement() {
                   <td><strong>{supplier.name}</strong>{supplier.address && <small>{supplier.address} {supplier.pin}</small>}</td>
                   <td>{supplier.contact || '-'}{supplier.mobile && <small>{supplier.mobile}</small>}{supplier.whatsapp && <small>WA: {supplier.whatsapp}</small>}</td>
                   <td>{supplier.gstin || 'Unregistered'}</td>
-                  <td>{supplier.state || '-'} ({supplier.stateCode || '-'})</td>
+                  <td>{stateByCode[getSupplierStateCode(supplier)] || supplier.state || '-'} ({getSupplierStateCode(supplier) || '-'})</td>
                   <td>{supplier.terms || '-'}</td>
                   <td>{formatCurrency(supplier.outstanding ?? supplier.openingBalance ?? 0)}</td>
                   <td><div className="supplier-row-actions"><button type="button" onClick={() => editSupplier(supplier)}>Edit</button><button type="button" className="delete" onClick={() => deleteSupplier(supplier)}>Delete</button></div></td>
@@ -2792,7 +2812,7 @@ function resolveSupply(supply) {
 
 // The person billing always chooses the supply type. A buyer state that does
 // not match is only pointed out, never applied on its own.
-function SupplySelector({ value, onChange, buyerStateCode, buyerState, gstEnabled }) {
+function SupplySelector({ value, onChange, buyerStateCode, buyerState, gstEnabled, legend = 'Place of Supply / விற்பனை இடம்', party = 'buyer' }) {
   const buyerSupply = !buyerStateCode ? null
     : buyerStateCode === sellerStateCode ? withinStateSupply
       : { type: 'state', state: buyerStateCode, country: '' }
@@ -2804,7 +2824,7 @@ function SupplySelector({ value, onChange, buyerStateCode, buyerState, gstEnable
   ]
   return (
     <fieldset className="supply-selector">
-      <legend>Place of Supply / விற்பனை இடம்</legend>
+      <legend>{legend}</legend>
       <div className="supply-choices">
         {choices.map(([type, label, tax]) => (
           <label key={type} className={value.type === type ? 'selected' : undefined}>
@@ -2823,7 +2843,7 @@ function SupplySelector({ value, onChange, buyerStateCode, buyerState, gstEnable
       </select>}
       {value.type === 'country' && <input aria-label="Country" value={value.country} onChange={(event) => onChange({ ...value, country: event.target.value })} placeholder="Country name" maxLength="60" />}
       {!matchesBuyer && <p className="supply-hint" role="status">
-        This buyer&apos;s GSTIN or saved state is {stateByCode[buyerStateCode]}. Check the choice above.
+        This {party}&apos;s GSTIN or saved state is {stateByCode[buyerStateCode]}. Check the choice above.
         <button type="button" onClick={() => onChange(buyerSupply)}>Use {buyerSupply.type === 'within' ? 'Within State' : `Other State - ${stateByCode[buyerStateCode]}`}</button>
       </p>}
       {!buyerStateCode && buyerState === 'Other State' && value.type === 'within' && <p className="supply-hint" role="status">This customer was saved earlier as Other State. Check the choice above.</p>}
